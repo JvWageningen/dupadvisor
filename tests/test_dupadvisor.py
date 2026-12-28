@@ -6,7 +6,7 @@ from pathlib import Path
 
 from dupadvisor.classify import build_candidates, choose_keeper
 from dupadvisor.commands import delete_commands
-from dupadvisor.llm import algorithmic_advice, ask_llm
+from dupadvisor.llm import algorithmic_advice, ask_llm, choose_default, discover_models
 from dupadvisor.scanner import find_duplicates, walk_files
 from dupadvisor.server import AppState, execute_delete
 
@@ -127,6 +127,52 @@ class LLMTests(unittest.TestCase):
     def test_algorithmic_advice_keeps_high_risk(self):
         advice = algorithmic_advice(self._candidates())
         self.assertEqual([a.action for a in advice], ["delete"])
+
+
+class DiscoveryTests(unittest.TestCase):
+    def test_parses_openai_models_with_load_state(self):
+        def fake(url, timeout):
+            return {
+                "data": [
+                    {
+                        "id": "muse-glimmer-1.5-30b-96k",
+                        "status": {"value": "loaded"},
+                        "context_length": 98304,
+                    },
+                    {"id": "qwen-35b", "status": {"value": "unloaded"}},
+                ]
+            }
+
+        models = discover_models("http://x/", get=fake)
+        self.assertEqual(models[0]["loaded"], True)
+        self.assertEqual(models[0]["context_length"], 98304)
+        self.assertFalse(models[1]["loaded"])
+
+    def test_ollama_tags_fallback(self):
+        def fake(url, timeout):
+            if url.endswith("/api/tags"):
+                return {"models": [{"name": "llama3:8b"}]}
+            raise OSError("nope")
+
+        self.assertEqual(
+            discover_models("http://x", get=fake),
+            [{"id": "llama3:8b", "loaded": None, "context_length": None}],
+        )
+
+    def test_default_prefers_glimmer_even_unloaded(self):
+        models = [
+            {"id": "qwen-loaded", "loaded": True, "context_length": 999999},
+            {"id": "muse-glimmer-1.5-30b-96k", "loaded": False, "context_length": 98304},
+        ]
+        self.assertEqual(choose_default(models), "muse-glimmer-1.5-30b-96k")
+
+    def test_default_prefers_loaded_then_largest_context(self):
+        models = [
+            {"id": "a", "loaded": False, "context_length": 999999},
+            {"id": "b", "loaded": True, "context_length": 100},
+        ]
+        self.assertEqual(choose_default(models), "b")
+        self.assertIsNone(choose_default([]))
 
 
 class DeleteGateTests(unittest.TestCase):

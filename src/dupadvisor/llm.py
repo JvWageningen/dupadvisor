@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 
 from dupadvisor.classify import Candidate
@@ -130,6 +132,140 @@ def _default_transport(payload: dict, base_url: str, api_key: str, timeout: floa
         return json.load(resp)
 
 
+def _get_json(url: str, timeout: float) -> dict:
+    with urllib.request.urlopen(url, timeout=timeout) as resp:
+        data = json.load(resp)
+    return data if isinstance(data, dict) else {}
+
+
+def discover_models(base_url: str, timeout: float = 3.0, get=None) -> list[dict]:
+    """List models from an OpenAI-compatible ``/v1/models`` (llama-swap etc.).
+
+    Falls back to Ollama's ``/api/tags``. Returns dicts with ``id``, plus
+    ``loaded`` / ``context_length`` when the server reports them.
+    """
+    get = get or _get_json
+    base = base_url.rstrip("/")
+    try:
+        data = get(base + "/v1/models", timeout)
+    except (urllib.error.URLError, OSError, ValueError, TimeoutError):
+        data = {}
+    entries = data.get("data") if isinstance(data, dict) else None
+    if isinstance(entries, list) and entries:
+        models = []
+        for item in entries:
+            if not isinstance(item, dict) or not item.get("id"):
+                continue
+            status = item.get("status")
+            models.append(
+                {
+                    "id": item["id"],
+                    "loaded": status.get("value") == "loaded" if isinstance(status, dict) else None,
+                    "context_length": item.get("context_length") or item.get("context_window"),
+                }
+            )
+        return models
+    try:
+        tags = get(base + "/api/tags", timeout)
+    except (urllib.error.URLError, OSError, ValueError, TimeoutError):
+        return []
+    return [
+        {"id": m["name"], "loaded": None, "context_length": None}
+        for m in tags.get("models", [])
+        if isinstance(m, dict) and m.get("name")
+    ]
+
+
+def _local_ips() -> list[str]:
+    """All non-loopback IPv4 addresses (UDP route, hostname, `ip` on Linux)."""
+    ips: list[str] = []
+
+    def add(ip: str) -> None:
+        if ip and not ip.startswith("127.") and ip not in ips:
+            ips.append(ip)
+
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect(("8.8.8.8", 80))
+            add(sock.getsockname()[0])
+    except OSError:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            add(info[4][0])
+    except OSError:
+        pass
+    try:  # Linux: covers Docker bridge IPs (e.g. 172.17.0.1)
+        import re
+        import subprocess
+
+        out = subprocess.run(
+            ["ip", "-4", "-o", "addr", "show"], capture_output=True, text=True, timeout=3
+        )
+        for ip in re.findall(r"inet (\d+\.\d+\.\d+\.\d+)/", out.stdout):
+            add(ip)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return ips
+
+
+def candidate_base_urls() -> list[str]:
+    urls = []
+    if os.environ.get("DUPADVISOR_LLM_BASE_URL"):
+        urls.append(os.environ["DUPADVISOR_LLM_BASE_URL"])
+    urls.extend(f"http://{ip}:9090" for ip in _local_ips())  # llama-swap may bind a bridge IP
+    urls.extend(f"http://127.0.0.1:{port}" for port in (9090, 5805, 8080, 11434, 1234, 8000))
+    seen: set[str] = set()
+    return [u for u in urls if not (u in seen or seen.add(u))]
+
+
+def choose_default(models: list[dict]) -> str | None:
+    """Default model: Glimmer first (loads on demand), then loaded, then largest context."""
+    if not models:
+        return None
+
+    def rank(m: dict) -> tuple:
+        return (
+            0 if "glimmer" in m["id"].lower() else 1,
+            0 if m.get("loaded") else 1,
+            -(m.get("context_length") or 0),
+        )
+
+    return sorted(models, key=rank)[0]["id"]
+
+
+def discover_local(timeout: float = 3.0, get=None) -> dict:
+    """Probe candidate endpoints in parallel; return the first (by priority)
+    that lists models, with its default model chosen."""
+    results: dict[str, list[dict]] = {}
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futures = {
+            pool.submit(discover_models, url, timeout, get): url for url in candidate_base_urls()
+        }
+        for future, url in futures.items():
+            try:
+                found = future.result()
+            except Exception:
+                found = []
+            if found:
+                results[url] = found
+
+    def named(url: str) -> bool:
+        # Prefer servers with human model ids (llama-swap) over a bare
+        # llama-server, whose only id is a filesystem path.
+        return any("/" not in m["id"] for m in results.get(url, []))
+
+    for want_named in (True, False):
+        for url in candidate_base_urls():
+            if results.get(url) and named(url) == want_named:
+                return {
+                    "base_url": url,
+                    "models": results[url],
+                    "default": choose_default(results[url]),
+                }
+    return {"base_url": None, "models": [], "default": None}
+
+
 def ask_llm(
     candidates: list[Candidate],
     *,
@@ -141,11 +277,18 @@ def ask_llm(
     transport=None,
 ) -> tuple[list[Advice], str | None]:
     """Return (advice, error). On any failure, returns algorithmic advice + error."""
-    base_url = base_url or os.environ.get("DUPADVISOR_LLM_BASE_URL", "http://127.0.0.1:8080")
-    model = model or os.environ.get("DUPADVISOR_LLM_MODEL", "")
     api_key = api_key if api_key is not None else os.environ.get("DUPADVISOR_LLM_API_KEY", "")
+    if not base_url:
+        base_url = os.environ.get("DUPADVISOR_LLM_BASE_URL", "")
     if not model:
-        return algorithmic_advice(candidates), "No LLM model configured (DUPADVISOR_LLM_MODEL)."
+        model = os.environ.get("DUPADVISOR_LLM_MODEL", "")
+    if not base_url or not model:
+        found = discover_local()
+        if found["default"]:
+            base_url = base_url or found["base_url"]
+            model = model or found["default"]
+    if not model or not base_url:
+        return algorithmic_advice(candidates), "No local LLM model detected."
     transport = transport or _default_transport
     by_path = {c.path: c for c in candidates}
     collected: list[Advice] = []

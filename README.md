@@ -22,6 +22,13 @@ only: the LLM never deletes anything.**
    Responses are validated against the scan; unknown paths dropped,
    keepers protected, high-risk unique deletes downgraded to `review`.
    Unreachable LLM → algorithmic advice, flagged in the UI.
+   **Model auto-detection:** the UI and `ask_llm` probe local endpoints
+   (`/v1/models`, Ollama `/api/tags`) in parallel — env override first,
+   then every non-loopback interface IP on `:9090` (llama-swap often binds
+   a Docker bridge IP), then loopback ports 9090/5805/8080/11434/1234/8000.
+   The default prefers a Glimmer model (it loads on demand), then loaded
+   models, then the largest context. Manual base URL/model entry remains
+   as a fallback when nothing is detected.
 4. **Gated deletion** (`server.py`) — single low-risk deletes run on one
    click. Bulk, medium/high-risk, and last-copy deletes require
    `confirm: true` after a confirmation dialog. Delete commands are also
@@ -31,9 +38,9 @@ only: the LLM never deletes anything.**
 
 ```bash
 cd dupadvisor
-export DUPADVISOR_LLM_BASE_URL=http://127.0.0.1:8080   # llama-swap default
-export DUPADVISOR_LLM_MODEL=<your-model-id>              # required for LLM advice
 PYTHONPATH=src python3 -m dupadvisor serve --port 8765
+# Models are auto-detected; optionally pin one:
+# export DUPADVISOR_LLM_BASE_URL=http://127.0.0.1:8080 DUPADVISOR_LLM_MODEL=<id>
 # open http://127.0.0.1:8765
 ```
 

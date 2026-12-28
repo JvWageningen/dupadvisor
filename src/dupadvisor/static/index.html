@@ -37,9 +37,14 @@ textarea{width:100%;min-height:60px}
 <section class="card"><h2>Duplicate groups</h2><div id="dups"></div></section>
 
 <section class="card"><h2>2. Advice</h2>
-<label><input type="checkbox" id="useLlm" checked> Ask local LLM (OpenAI-compatible)</label>
-<label>Base URL: <input id="baseUrl" size="40"></label>
-<label>Model: <input id="model" size="30"></label>
+<label><input type="checkbox" id="useLlm" checked> Ask local LLM (auto-detected)</label>
+<span id="detectedBase"></span>
+<button id="refreshModels">Refresh models</button>
+<select id="modelSelect" size="1"></select>
+<div id="manualLlm" style="display:none">
+  <label>Base URL (manual): <input id="baseUrl" size="40"></label>
+  <label>Model (manual): <input id="model" size="30"></label>
+</div>
 <button id="adviseBtn">Get advice</button>
 <span id="adviceStatus"></span><p id="adviceError"></p>
 <div id="advice"></div>
@@ -54,7 +59,22 @@ textarea{width:100%;min-height:60px}
 const $=id=>document.getElementById(id);
 const fmt=n=>new Intl.NumberFormat().format(n);
 async function j(url,opt){const r=await fetch(url,opt);const d=await r.json().catch(()=>({}));if(!r.ok)throw d;return d;}
-async function loadConfig(){try{const c=await j('/api/config');$('baseUrl').value=c.llm_base_url;$('model').value=c.llm_model;}catch(e){}}
+async function loadModels(){
+  try{
+    const d=await j('/api/models');
+    if(!d.models.length)throw new Error('no models found');
+    $('detectedBase').textContent='Detected at '+d.base_url+' — '+d.models.length+' model(s)';
+    $('baseUrl').value=''; $('model').value='';
+    $('manualLlm').style.display='none';
+    $('modelSelect').innerHTML=d.models.map(m=>
+      `<option value="${m.id}"${m.id===d.default?' selected':''}>${m.id}${m.loaded?' (loaded)':''}${m.context_length?' · '+fmt(m.context_length)+' ctx':''}</option>`).join('');
+  }catch(e){
+    $('detectedBase').textContent='No local LLM detected — enter manually:';
+    $('manualLlm').style.display='block';
+    try{const c=await j('/api/config');$('baseUrl').value=c.llm_base_url;$('model').value=c.llm_model;}catch(_){}
+  }
+}
+$('refreshModels').onclick=loadModels;
 async function poll(){
   try{const s=await j('/api/status');$('status').textContent=`scan: ${s.status.scan} · advice: ${s.status.advice} · ${fmt(s.files)} files`;
     if(s.status.scan==='done')renderResults();
@@ -65,7 +85,7 @@ async function poll(){
 $('scanBtn').onclick=async()=>{try{await j('/api/scan',{method:'POST',headers:{'Content-Type':'application/json'},
   body:JSON.stringify({roots:$('roots').value.split('\n').map(s=>s.trim()).filter(Boolean),min_age_days:+$('minAge').value})});poll();}catch(e){alert(e.error||e)}};
 $('adviseBtn').onclick=async()=>{try{await j('/api/advise',{method:'POST',headers:{'Content-Type':'application/json'},
-  body:JSON.stringify({use_llm:$('useLlm').checked,base_url:$('baseUrl').value,model:$('model').value})});poll();}catch(e){alert(e.error||e)}};
+  body:JSON.stringify({use_llm:$('useLlm').checked,base_url:$('baseUrl').value||$('detectedBase').textContent.replace(/^Detected at /,'').split(' ')[0]||undefined,model:$('model').value||$('modelSelect').value||undefined})});poll();}catch(e){alert(e.error||e)}};
 async function search(){const d=await j('/api/files?q='+encodeURIComponent($('q').value)+'&limit=200');
   $('fileCount').textContent=`${fmt(d.total)} matches`;
   $('files').innerHTML=d.files.map(f=>`<tr><td>${f.path.replace(/</g,'&lt;')}</td><td>${fmt(f.size)}</td><td>${f.ext}</td></tr>`).join('');}
@@ -122,5 +142,5 @@ function renderAdvice(advice){
 async function delOne(a){ if(oneClick(a)){await doDelete([a],false);} else askConfirm([a],'Risky or unique-file delete.'); }
 async function delBulk(items){ askConfirm(items,'Bulk delete.'); }
 async function showCmd(a){const d=await j('/api/commands',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({paths:[a.path]})});alert(d.posix+'\n\n'+d.powershell);}
-loadConfig(); poll();
+loadModels(); poll();
 </script></body></html>

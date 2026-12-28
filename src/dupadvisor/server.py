@@ -19,7 +19,7 @@ from urllib.parse import parse_qs, urlparse
 
 from dupadvisor.classify import build_candidates, is_system_path
 from dupadvisor.commands import delete_commands, preferred_shell
-from dupadvisor.llm import algorithmic_advice, ask_llm
+from dupadvisor.llm import algorithmic_advice, ask_llm, discover_local
 from dupadvisor.scanner import (
     DuplicateGroup,
     FileEntry,
@@ -209,6 +209,8 @@ class Handler(BaseHTTPRequestHandler):
                     "preferred_shell": preferred_shell(),
                 },
             )
+        if parsed.path == "/api/models":
+            return self._json(200, discover_local())
         if parsed.path == "/api/status":
             return self._json(
                 200,

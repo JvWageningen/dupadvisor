@@ -1,5 +1,19 @@
 # Changelog
 
+## 2026-12-28 — auto-detect local models (default: Muse Glimmer)
+
+- `llm.discover_models` parses `/v1/models` (load state + context) with
+  Ollama `/api/tags` fallback; `discover_local` probes env, all
+  non-loopback IPs on `:9090`, and loopback ports in parallel, preferring
+  servers with human model IDs over bare llama-server path IDs.
+- `choose_default` ranks Glimmer first (on-demand load), then loaded,
+  then largest context. `ask_llm` auto-resolves base URL/model when not
+  given. New `GET /api/models`; UI auto-loads a model picker on open with
+  manual entry only as fallback.
+- Verified live: `/api/models` found 13 llama-swap models at
+  `172.17.0.1:9090`, default `muse-glimmer-1.5-30b-96k`; a real
+  `use_llm: true` request returned `source: llm` advice.
+
 ## 2026-12-28 — v0.1.0 initial build
 
 - Fast staged-hash duplicate detection (size → sample → SHA-256) with
