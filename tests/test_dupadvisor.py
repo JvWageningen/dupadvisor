@@ -7,10 +7,12 @@ from pathlib import Path
 from dupadvisor.classify import (
     _classify_unique,
     agent_summary,
+    build_bundles,
     build_candidates,
     choose_keeper,
     find_extracted_installers,
     find_superseded,
+    is_template_group,
 )
 from dupadvisor.commands import delete_commands
 from dupadvisor.integrity import annotate_integrity, check_media
@@ -231,6 +233,100 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(delete_commands([]), {"posix": "", "powershell": ""})
 
 
+def _dup_group(paths: dict[str, int]) -> list:
+    """Build one DuplicateGroup from {path: size} (mtime increasing)."""
+    from dupadvisor.scanner import DuplicateGroup
+
+    files = []
+    for i, (path, size) in enumerate(sorted(paths.items())):
+        files.append(
+            FileEntry(path=path, size=size, mtime_ns=1_000_000 + i, ext=Path(path).suffix.lower())
+        )
+    return [DuplicateGroup(sha256="ab" * 32, size=next(iter(paths.values())), files=files)]
+
+
+class TemplateAndMinSizeTests(unittest.TestCase):
+    def test_session_spanning_group_is_template_medium(self):
+        paths = {
+            "/x/Codex/2026-12-13/sess-a/work/repo/app.py": 500,
+            "/x/Codex/2026-12-21/sess-b/work/repo/app.py": 500,
+        }
+        group = _dup_group(paths)
+        self.assertTrue(is_template_group(group[0].files))
+        entries = group[0].files
+        cands = build_candidates(entries, group)
+        self.assertEqual(len(cands), 1)  # only the extra; keeper excluded
+        self.assertEqual(cands[0].risk, "medium")
+        self.assertTrue(cands[0].template)
+        self.assertTrue(cands[0].reason.startswith("Template/session copy"))
+
+    def test_sibling_instance_same_suffix_is_template(self):
+        paths = {"/x/a/repo/mod.py": 100, "/x/b/repo/mod.py": 100}
+        self.assertTrue(is_template_group(_dup_group(paths)[0].files))
+
+    def test_plain_duplicate_stays_low(self):
+        paths = {"/x/one.bin": 100, "/x/two.bin": 100}
+        group = _dup_group(paths)
+        self.assertFalse(is_template_group(group[0].files))
+        cands = build_candidates(group[0].files, group)
+        self.assertEqual(cands[0].risk, "low")
+        self.assertFalse(cands[0].template)
+
+    def test_min_size_excludes_small_candidates(self):
+        paths = {"/x/a/big.bin": 200_000, "/x/b/big.bin": 200_000, "/x/c/tiny.log": 100}
+        # DuplicateGroup built directly; unique tiny.log classified by rules.
+        entries = [
+            FileEntry(path=p, size=s, mtime_ns=1_000_000, ext=Path(p).suffix.lower())
+            for p, s in paths.items()
+        ]
+        group = _dup_group({"/x/a/big.bin": 200_000, "/x/b/big.bin": 200_000})
+        cands = build_candidates(entries, group, min_size=1024 * 1024)
+        self.assertEqual(cands, [])
+        cands_small = build_candidates(entries, group, min_size=0)
+        self.assertTrue(any(c.path.endswith("tiny.log") for c in cands_small))
+
+    def test_min_size_applies_to_duplicate_extras(self):
+        paths = {"/x/a/small.bin": 10, "/x/b/small.bin": 10}
+        group = _dup_group(paths)
+        self.assertEqual(build_candidates(group[0].files, group, min_size=100), [])
+
+
+class BundleTests(unittest.TestCase):
+    def test_directory_bundle_threshold_and_synthetic(self):
+        from dupadvisor.classify import Candidate
+
+        def cand(path, size, kind="duplicate", risk="low", reason="dup"):
+            return Candidate(
+                path=path, size=size, ext=".bin", age_days=1.0, kind=kind, risk=risk, reason=reason
+            )
+
+        cands = [
+            cand("/x/dir/a.bin", 100),
+            cand("/x/dir/b.bin", 100),
+            cand("/x/dir/c.bin", 100),
+            cand("/y/d.bin", 100),  # singleton dir: no directory bundle
+            cand(
+                "/z/old-1.0.zip",
+                100,
+                kind="unique",
+                risk="medium",
+                reason="Superseded by newer version: /z/old-2.0.zip",
+            ),
+            cand("/w/keep.bin", 100, kind="unique", risk="high"),
+        ]
+        bundles = build_bundles(cands, min_bundle_files=3)
+        dir_bundle = next(b for b in bundles if b["id"] == "dir:/x/dir")
+        self.assertEqual(dir_bundle["count"], 3)
+        self.assertEqual(dir_bundle["bytes"], 300)
+        self.assertFalse(any(b["id"] == "dir:/y" for b in bundles))
+        synthetic = next(b for b in bundles if b["id"] == "all-low-duplicates")
+        self.assertEqual(synthetic["count"], 4)  # 3 in /x/dir + 1 in /y
+        superseded = next(b for b in bundles if b["id"] == "superseded")
+        self.assertEqual(superseded["paths"], ["/z/old-1.0.zip"])
+        # Sorted largest first.
+        self.assertEqual(bundles, sorted(bundles, key=lambda b: -b["bytes"]))
+
+
 class LLMTests(unittest.TestCase):
     def _candidates(self):
         root = make_tree({"a.bin": b"dup", "b.bin": b"dup"})
@@ -330,6 +426,7 @@ class LLMTests(unittest.TestCase):
                         "kind": "unique",
                         "risk": "medium",
                         "keeper": None,
+                        "template_copy": False,
                         "algorithmic_reason": "old media",
                     }
                 ]

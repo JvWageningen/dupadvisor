@@ -114,6 +114,7 @@ class Candidate:
     sha256: str | None = None
     keeper: str | None = None
     integrity: str = "unknown"
+    template: bool = False
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -387,10 +388,55 @@ def find_extracted_installers(entries: list[FileEntry]) -> set[str]:
     }
 
 
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _session_root(path: str) -> str | None:
+    """Session-instance root: directory after a YYYY-MM-DD component.
+
+    Codex sessions live under ``Codex/<date>/<session-id>/``. The session
+    root is everything up to and including the session id.
+    """
+    parts = Path(path).parts
+    for i, part in enumerate(parts[:-1]):
+        if _DATE_RE.match(part):
+            return str(Path(*parts[: i + 2]))
+    return None
+
+
+def is_template_group(files: list[FileEntry]) -> bool:
+    """True when identical copies belong to separate project instances.
+
+    Two triggers: copies spanning distinct session roots (Codex
+    ``<date>/<id>``), or copies that share an identical suffix below a
+    single diverging directory level (``a/repo/x.py`` vs ``b/repo/x.py``).
+    Deleting such a copy can break that instance's project even though
+    the bytes are identical, so these are never one-click deletions.
+    """
+    roots = {_session_root(f.path) for f in files}
+    roots.discard(None)
+    if len(roots) >= 2:
+        return True
+    parts = [Path(f.path).parts for f in files]
+    if len({len(p) for p in parts}) != 1:
+        return False
+    lcp_len = 0
+    for seg in zip(*parts):
+        if len(set(seg)) == 1:
+            lcp_len += 1
+        else:
+            break
+    # Paths diverge at lcp_len; identical suffixes below the diverging
+    # component (at least the filename) mark sibling project instances.
+    suffixes = [p[lcp_len + 1 :] for p in parts]
+    return len(suffixes[0]) >= 1 and len(set(suffixes)) == 1
+
+
 def build_candidates(
     entries: list[FileEntry],
     groups: list[DuplicateGroup],
     min_age_days: float = 0.0,
+    min_size: int = 0,
 ) -> list[Candidate]:
     """Duplicate extras (keeper excluded) + notable unique files.
 
@@ -403,8 +449,9 @@ def build_candidates(
     for group in groups:
         keeper = choose_keeper(group.files)
         seen_hashes.add(group.sha256)
+        template = is_template_group(group.files)
         for entry in group.files:
-            if entry.path == keeper.path:
+            if entry.path == keeper.path or entry.size < min_size:
                 continue
             candidates.append(
                 Candidate(
@@ -413,9 +460,16 @@ def build_candidates(
                     ext=entry.ext,
                     age_days=entry.age_days,
                     kind="duplicate",
-                    risk="low",
-                    reason=f"Exact duplicate; most recent kept: {keeper.path} "
-                    f"(SHA-256 {group.sha256[:12]}…)"
+                    risk="medium" if template else "low",
+                    reason=(
+                        "Template/session copy: identical file exists in "
+                        "another project instance; deleting may break that "
+                        f"session's project. Most recent kept: {keeper.path} "
+                        f"(SHA-256 {group.sha256[:12]}…)"
+                        if template
+                        else f"Exact duplicate; most recent kept: {keeper.path} "
+                        f"(SHA-256 {group.sha256[:12]}…)"
+                    )
                     + (
                         " — ⚠ CORRUPT in all copies (byte-identical)."
                         if group.integrity == "corrupt"
@@ -425,6 +479,7 @@ def build_candidates(
                     sha256=group.sha256,
                     keeper=keeper.path,
                     integrity=group.integrity,
+                    template=template,
                 )
             )
     hashed_paths = {e.path for g in groups for e in g.files}
@@ -457,10 +512,67 @@ def build_candidates(
         else:
             cand = _classify_unique(entry)
         # High/forbidden uniques are not deletion candidates; the rules keep them.
-        if cand.risk in ("high", "forbidden") or entry.age_days < min_age_days:
+        if (
+            cand.risk in ("high", "forbidden")
+            or entry.age_days < min_age_days
+            or entry.size < min_size
+        ):
             continue
         candidates.append(cand)
     return sort_candidates(candidates)
+
+
+def build_bundles(
+    candidates: list[Candidate],
+    min_bundle_files: int = 3,
+    min_bundle_bytes: int = 1024 * 1024,
+) -> list[dict]:
+    """Group candidates into batch-delete bundles for one-click review.
+
+    Directory bundles cover every parent directory holding at least
+    ``min_bundle_files`` candidates or ``min_bundle_bytes`` of reclaimable
+    data. Two cross-cutting bundles cover the safe bulk cases: low-risk
+    duplicate extras (hash-proven identical) and superseded/extracted
+    installers. Bundles may overlap; the delete endpoint tolerates
+    already-removed paths and reports per-file results.
+    """
+    by_dir: dict[str, list[Candidate]] = {}
+    for cand in candidates:
+        by_dir.setdefault(str(Path(cand.path).parent), []).append(cand)
+
+    def bundle(bundle_id: str, kind: str, label: str, members: list[Candidate]) -> dict:
+        risks: dict[str, int] = {}
+        for member in members:
+            risks[member.risk] = risks.get(member.risk, 0) + 1
+        return {
+            "id": bundle_id,
+            "kind": kind,
+            "label": label,
+            "count": len(members),
+            "bytes": sum(m.size for m in members),
+            "risks": risks,
+            "paths": [m.path for m in members],
+        }
+
+    bundles: list[dict] = []
+    for directory, members in by_dir.items():
+        if len(members) >= min_bundle_files or sum(m.size for m in members) >= min_bundle_bytes:
+            bundles.append(bundle(f"dir:{directory}", "directory", directory, members))
+    low_dups = [c for c in candidates if c.kind == "duplicate" and c.risk == "low"]
+    if len(low_dups) >= min_bundle_files:
+        bundles.append(
+            bundle("all-low-duplicates", "duplicates", "All low-risk duplicate extras", low_dups)
+        )
+    superseded = [
+        c
+        for c in candidates
+        if c.reason.startswith(("Superseded by newer version", "Extracted copy exists"))
+    ]
+    if superseded:
+        bundles.append(
+            bundle("superseded", "superseded", "Superseded & extracted installers", superseded)
+        )
+    return sorted(bundles, key=lambda b: (-b["bytes"], b["label"]))
 
 
 def agent_summary(candidates: list[Candidate]) -> dict:

@@ -1,157 +1,551 @@
 <!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8">
+<html lang="en">
+<head>
+<meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>dupadvisor — scan, duplicates, LLM cleanup advice</title>
 <style>
-body{font-family:system-ui,sans-serif;max-width:1100px;margin:1rem auto;padding:0 1rem}
-.card{border:1px solid #bbb;border-radius:8px;padding:1rem;margin:.75rem 0}
-.badge{padding:.15rem .5rem;border-radius:99px;font-size:.8rem}
-.low{background:#d7f5d7}.medium{background:#fff3b0}.high{background:#ffc9c9}.forbidden{background:#ddd}
-button{cursor:pointer;padding:.4rem .8rem;margin:.2rem}
-table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid #ddd;padding:.35rem;text-align:left}
-code{word-break:break-all}
-dialog{max-width:640px;width:90%}dialog ul{max-height:300px;overflow:auto}
-#healthbar{height:10px;background:#eee;border-radius:5px} #healthfill{height:100%;background:#4caf50;border-radius:5px}
-textarea{width:100%;min-height:60px}
-</style></head><body>
-<h1>dupadvisor</h1>
-<p>Fast scan + SHA-256 duplicate detection (algorithmic). The local LLM only <em>advises</em> on metadata — it never deletes. Safe single deletes run on one click; bulk or risky deletes ask first.</p>
+:root{--bg:#15181d;--panel:#1e232b;--panel2:#252b35;--border:#343c49;--text:#e6eaf0;--muted:#9aa6b5;--accent:#2f81f7;--accent2:#1f6feb;--danger:#e5534b;--ok:#3fb950;--warn:#d29922;--forbidden:#8b949e}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;font-size:14px}
+header{display:flex;gap:1rem;align-items:flex-start;flex-wrap:wrap;background:var(--panel);border-bottom:1px solid var(--border);padding:.6rem 1rem}
+.brand{font-size:1.25rem;font-weight:700;white-space:nowrap}
+.brand small{display:block;font-size:.75rem;color:var(--muted);font-weight:400}
+.top-controls{display:flex;gap:.5rem;align-items:end;flex-wrap:wrap;flex:1;min-width:300px}
+.top-controls label{color:var(--muted);font-size:.8rem;display:flex;flex-direction:column;gap:.25rem}
+input,select,textarea{background:#0d1117;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:.45rem .55rem;font:inherit}
+input[type=checkbox]{padding:0}
+button{cursor:pointer;padding:.45rem .85rem;border-radius:6px;border:1px solid var(--border);background:var(--panel2);color:var(--text)}
+button:hover{border-color:var(--accent)}
+button.primary{background:var(--accent2);border-color:var(--accent);color:#fff}
+button.danger{background:var(--danger);border-color:var(--danger);color:#fff}
+button:disabled{opacity:.5;cursor:default}
+button.small{padding:.25rem .55rem;font-size:.85rem}
+#summaryPanel{margin-left:auto;background:var(--panel2);border:1px solid var(--border);border-radius:8px;padding:.5rem .8rem;display:grid;grid-template-columns:repeat(3,auto);gap:.35rem 1.2rem;min-width:420px}
+#summaryPanel .stat b{display:block;font-size:1.05rem}
+#summaryPanel .stat span{color:var(--muted);font-size:.75rem;text-transform:uppercase;letter-spacing:.04em}
+.progress-wrap{width:100%;height:14px;background:#0d1117;border:1px solid var(--border);border-radius:99px;overflow:hidden}
+#scanProgress{height:100%;width:0%;background:var(--accent);transition:width .3s}
+#scanProgress.indeterminate{width:40%;animation:pulse 1.2s ease-in-out infinite}
+@keyframes pulse{50%{width:65%}}
+#scanText{color:var(--muted);font-size:.85rem}
+nav.tabs{display:flex;gap:.25rem;background:var(--panel);border-bottom:1px solid var(--border);padding:.4rem 1rem 0}
+nav.tabs button{border-bottom:none;border-radius:8px 8px 0 0;background:transparent;color:var(--muted)}
+nav.tabs button.active{background:var(--panel2);color:var(--text);border-color:var(--border);box-shadow:inset 0 2px 0 var(--accent)}
+main{padding:1rem}
+section.tab{display:none}section.tab.active{display:block}
+.split{display:grid;grid-template-columns:1.6fr 1fr;gap:1rem}
+@media(max-width:900px){.split{grid-template-columns:1fr}#summaryPanel{min-width:0;margin-left:0}}
+.panel{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:.8rem;margin:.75rem 0}
+.panel h2,.panel h3{margin:.2rem 0 .6rem}
+table{border-collapse:collapse;width:100%}th,td{border-bottom:1px solid var(--border);padding:.4rem .5rem;text-align:left;vertical-align:top}
+th{color:var(--muted);font-size:.8rem;text-transform:uppercase;letter-spacing:.04em}
+tr.row-selected td{background:var(--accent2);color:#fff}
+tbody tr.clickable{cursor:pointer}tbody tr.clickable:hover td{background:var(--panel2)}
+.pctbar{display:inline-block;width:70px;height:8px;background:#0d1117;border-radius:99px;vertical-align:middle;overflow:hidden}
+.pctbar i{display:block;height:100%;background:var(--accent)}
+.swatch{display:inline-block;width:12px;height:12px;border-radius:3px;vertical-align:middle;margin-right:.4rem;border:1px solid rgba(255,255,255,.25)}
+.badge{display:inline-block;padding:.12rem .5rem;border-radius:99px;font-size:.75rem;font-weight:600}
+.badge.low{background:#12351d;color:#7ee787}.badge.medium{background:#3d2f0a;color:#e3b341}.badge.high{background:#471a1a;color:#ff7b72}.badge.forbidden{background:#333;color:#9aa6b5}
+.badge.template{background:#3b2f5a;color:#c2a8ff}.badge.keep{background:#12351d;color:#7ee787}.badge.action-delete{background:#471a1a;color:#ff7b72}.badge.action-keep{background:#12351d;color:#7ee787}.badge.action-review{background:#3d2f0a;color:#e3b341}
+code{word-break:break-all;background:#0d1117;padding:.1rem .3rem;border-radius:4px}
+.muted{color:var(--muted)} .error{color:#ff7b72}
+#treemap{position:relative;height:480px;background:#0d1117;border:1px solid var(--border);border-radius:8px;overflow:hidden}
+.tm-node{position:absolute;overflow:hidden;border:1px solid rgba(0,0,0,.45);color:#fff}
+.tm-label{position:absolute;left:0;top:0;right:0;background:rgba(0,0,0,.55);padding:2px 5px;font-size:.75rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;z-index:2}
+.tm-leaf{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;text-align:center;padding:16px 4px 4px;font-size:.75rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tm-node:hover,.tm-leaf:hover{outline:3px solid #fff;outline-offset:-3px;z-index:3}
+.tm-node.selected,.tm-leaf.selected{outline:3px solid var(--accent);outline-offset:-3px;z-index:3;box-shadow:inset 0 0 0 3px #fff}
+#statusbar{position:sticky;bottom:0;background:var(--panel);border-top:1px solid var(--border);padding:.5rem 1rem;color:var(--muted);display:flex;gap:1.5rem;flex-wrap:wrap}
+#statusbar b{color:var(--text);font-weight:600}
+dialog{background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:10px;max-width:680px;width:92%}
+dialog::backdrop{background:rgba(0,0,0,.6)}
+dialog ul{max-height:300px;overflow:auto}
+pre{background:#0d1117;border:1px solid var(--border);border-radius:6px;padding:.6rem;overflow:auto;white-space:pre-wrap;word-break:break-all}
+.advice-item,.cand-item,.dup-group{border-bottom:1px solid var(--border);padding:.6rem 0}
+.factors{margin:.3rem 0 .3rem 1.2rem;color:var(--muted)}
+.factors li{margin:.15rem 0}
+.checklist label{display:flex;gap:.5rem;align-items:flex-start;padding:.4rem;border-bottom:1px solid var(--border);cursor:pointer}
+.checklist label:hover{background:var(--panel2)}
+.toolbar{display:flex;gap:.6rem;align-items:end;flex-wrap:wrap}
+.toolbar label{color:var(--muted);font-size:.85rem;display:flex;flex-direction:column;gap:.25rem}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">dupadvisor<small>Advice only — never auto-deletes</small></div>
+  <div class="top-controls">
+    <label>Select: (comma-separated paths)<input id="roots" size="52" placeholder="/home/me/Downloads, /home/me/Documents"></label>
+    <label>Min size (MB)<input id="minSizeMb" type="number" value="0" min="0" step="any" style="width:90px"></label>
+    <label>Min age (days)<input id="minAge" type="number" value="0" min="0" style="width:90px"></label>
+    <button id="scanBtn" class="primary">Scan</button>
+    <span id="scanText">Idle — choose folders and press Scan.</span>
+  </div>
+  <div id="summaryPanel" aria-live="polite">
+    <div class="stat"><span>Total Space</span><b id="sumTotal">—</b></div>
+    <div class="stat"><span>Space Used</span><b id="sumUsed">—</b></div>
+    <div class="stat"><span>Reclaimable</span><b id="sumReclaim">—</b></div>
+    <div class="stat"><span>Files</span><b id="sumFiles">—</b></div>
+    <div class="stat"><span>Duplicate groups</span><b id="sumDups">—</b></div>
+    <div class="stat"><span>Candidates</span><b id="sumCands">—</b></div>
+    <div class="progress-wrap" style="grid-column:1/-1"><div id="scanProgress" role="progressbar" aria-valuemin="0" aria-valuemax="100"></div></div>
+    <p class="muted" style="grid-column:1/-1;margin:0;font-size:.75rem">Space Used equals the scanned total (no drive-free data is available). Reclaimable = duplicate reclaimable + low-risk candidates.</p>
+  </div>
+</header>
 
-<section class="card"><h2>1. Scan</h2>
-<label>Root directories (one per line — avoid scanning <code>/</code> or <code>C:\</code> wholesale):<br>
-<textarea id="roots" placeholder="/home/me/Downloads&#10;/home/me/Documents"></textarea></label>
-<label>Min age for unique-file candidates (days): <input id="minAge" type="number" value="0" min="0"></label>
-<button id="scanBtn">Scan</button>
-<span id="status">idle</span>
-<div id="summary"></div>
-<div id="healthbar" title="Reclaimable duplicate bytes as % of scanned total"><div id="healthfill" style="width:0%"></div></div>
-<p id="healthText"></p>
+<nav class="tabs" role="tablist">
+  <button data-tab="tree" class="active">Tree View</button>
+  <button data-tab="files">File View</button>
+  <button data-tab="advice">Advice</button>
+  <button data-tab="about">About</button>
+</nav>
+
+<main>
+<section id="tab-tree" class="tab active">
+  <div class="split">
+    <div class="panel"><h2>Folders</h2>
+      <table><thead><tr><th>Folder</th><th>% of Parent</th><th>Size</th><th>Items</th><th>Files</th><th>Folders</th><th>Modified</th></tr></thead>
+      <tbody id="folderTable"><tr><td colspan="7" class="muted">Scan to populate.</td></tr></tbody></table>
+    </div>
+    <div class="panel"><h2>Extensions</h2>
+      <table><thead><tr><th>Extension</th><th>Percent</th><th>Size</th><th>Files</th></tr></thead>
+      <tbody id="extTable"><tr><td colspan="4" class="muted">Scan to populate.</td></tr></tbody></table>
+    </div>
+  </div>
+  <div class="panel"><h2>Treemap</h2><div id="treemap" aria-label="Treemap of folder sizes"></div>
+  <p class="muted">Hover a rectangle to see its path in the status bar. Click a rectangle (or a folder row) to select it.</p></div>
 </section>
 
-<section class="card"><h2>File browser</h2>
-<input id="q" placeholder="Search file names instantly…" style="width:60%">
-<button id="searchBtn">Search</button><span id="fileCount"></span>
-<table><thead><tr><th>Path</th><th>Size</th><th>Ext</th></tr></thead><tbody id="files"></tbody></table>
+<section id="tab-files" class="tab">
+  <div class="panel"><h2>Files</h2>
+    <div class="toolbar">
+      <label>Search<input id="q" placeholder="Search file names…" size="40"></label>
+      <button id="searchBtn">Search</button>
+      <button id="prevBtn">← Previous</button><button id="nextBtn">Next →</button>
+      <span id="fileCount" class="muted"></span>
+    </div>
+    <table><thead><tr><th>Path</th><th>Size</th><th>Ext</th><th>Modified</th></tr></thead><tbody id="files"></tbody></table>
+  </div>
 </section>
 
-<section class="card"><h2>Duplicate groups</h2><div id="dups"></div></section>
+<section id="tab-advice" class="tab">
+  <div class="panel"><h2>1. Get advice</h2>
+    <div class="toolbar">
+      <label><input type="checkbox" id="useLlm" checked style="width:auto"> Ask local LLM (auto-detected)</label>
+      <span id="detectedBase" class="muted"></span>
+      <button id="refreshModels" class="small">Refresh models</button>
+      <label>Model<select id="modelSelect"></select></label>
+    </div>
+    <div id="manualLlm" style="display:none" class="toolbar">
+      <label>Base URL (manual)<input id="baseUrl" size="40"></label>
+      <label>Model (manual)<input id="model" size="30"></label>
+    </div>
+    <div class="toolbar">
+      <label style="flex-direction:row;align-items:center"><input type="checkbox" id="onlyAmbiguous" checked style="width:auto"> LLM only on ambiguous (medium-risk) files</label>
+      <button id="adviseBtn" class="primary">Get advice</button>
+      <progress id="adviceProgress" max="100" value="0" style="width:300px"></progress>
+      <span id="adviceProgressText" class="muted"></span>
+      <span id="adviceStatus" class="muted"></span>
+    </div>
+    <p id="adviceError" class="error"></p>
+    <p class="muted">The local LLM only advises on metadata — it never deletes. One-click delete is available only for <b>delete</b> advice with <b>low</b> risk; everything else asks for confirmation.</p>
+  </div>
 
-<section class="card"><h2>2. Advice</h2>
-<label><input type="checkbox" id="useLlm" checked> Ask local LLM (auto-detected)</label>
-<span id="detectedBase"></span>
-<button id="refreshModels">Refresh models</button>
-<select id="modelSelect" size="1"></select>
-<div id="manualLlm" style="display:none">
-  <label>Base URL (manual): <input id="baseUrl" size="40"></label>
-  <label>Model (manual): <input id="model" size="30"></label>
-</div>
-<label><input type="checkbox" id="onlyAmbiguous" checked> LLM only on ambiguous (medium-risk) files</label>
-<button id="adviseBtn">Get advice</button>
-<div id="adviceProgressWrap" style="display:none"><progress id="adviceProgress" max="100" value="0" style="width:300px"></progress> <span id="adviceProgressText"></span></div>
-<span id="adviceStatus"></span><p id="adviceError"></p>
-<div id="advice"></div>
+  <div class="panel"><h2>Duplicate groups</h2><div id="dups"><p class="muted">Scan to populate. The most recent copy is the keeper.</p></div></div>
+
+  <div class="panel"><h2>Cleanup bundles</h2>
+    <p class="muted">Bundles may overlap. Selecting bundles and deleting goes through the same confirmation flow as any risky / bulk delete.</p>
+    <div id="bundles" class="checklist"><p class="muted">No bundles yet.</p></div>
+    <button id="deleteBundlesBtn" class="danger">Delete selected bundles…</button>
+  </div>
+
+  <div class="panel"><h2>Candidates</h2><div id="candidates"><p class="muted">No candidates yet.</p></div></div>
+
+  <div class="panel"><h2>Advice (grouped by risk × kind)</h2><div id="advice"><p class="muted">No advice yet — scan first, then ask for advice.</p></div></div>
 </section>
+
+<section id="tab-about" class="tab">
+  <div class="panel"><h2>About dupadvisor</h2>
+    <p>Fast scan + SHA-256 duplicate detection (algorithmic). The local LLM only <em>advises</em> on metadata — it never deletes files on its own.</p>
+    <p>Safe single deletes run on one click (<b>action = delete</b> and <b>risk = low</b> only). Bulk, risky, unique-file, and delete-every-copy deletes require confirmation in a dialog.</p>
+    <p>Duplicate keeper rule: the most recent copy is kept; extra copies are candidates. Corrupt duplicate groups are flagged — all copies are byte-identical, so none is a clean original.</p>
+    <p>Space Used in the summary equals the scanned total: the backend reports scanned bytes only, not free drive space, so no drive-free numbers are invented.</p>
+  </div>
+</section>
+</main>
+
+<footer id="statusbar"><span>Selected Files: <b id="sbFiles">0</b></span><span>Total Size: <b id="sbSize">0.0 MB</b></span><span id="sbHover"></span></footer>
 
 <dialog id="confirm"><h3>Confirm deletion</h3><p id="confirmText"></p><ul id="confirmList"></ul>
-<pre><code id="confirmCmd"></code></pre>
+<p class="muted">Delete command preview:</p><pre id="confirmCmd"></pre>
 <button id="cancelConfirm">Cancel</button>
-<button id="doConfirm" style="background:#c62828;color:#fff">Delete</button></dialog>
+<button id="doConfirm" class="danger">Delete</button></dialog>
+
+<dialog id="cmdDialog"><h3>Delete command</h3><pre id="cmdText"></pre>
+<p class="muted" id="cmdShell"></p><button id="closeCmd">Close</button></dialog>
 
 <script>
 const $=id=>document.getElementById(id);
-const fmt=n=>new Intl.NumberFormat().format(n);
-const mb=n=>(n/1048576).toFixed(1)+' MB';
+const fmt=n=>new Intl.NumberFormat().format(Math.round(Number(n)||0));
+const mb=n=>((Number(n)||0)/1048576).toFixed(1)+' MB';
+const esc=s=>String(s??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 async function j(url,opt){const r=await fetch(url,opt);const d=await r.json().catch(()=>({}));if(!r.ok)throw d;return d;}
+
+let scanStart=null, lastScanPhase=null, lastAdviceState=null, selectedPath=null, selectedNode=null;
+let treeRoots=[], hoveredPath='', fileOffset=0, fileQuery='', results=null, sizeByPath={};
+
+function setStatusBar(){
+  const files=selectedNode!=null?(selectedNode.count??0):(results?results.file_count:0);
+  const bytes=selectedNode!=null?(selectedNode.bytes??0):(results?results.total_bytes:0);
+  $('sbFiles').textContent=fmt(files);
+  $('sbSize').textContent=mb(bytes);
+  $('sbHover').textContent=hoveredPath?('Hovered: '+hoveredPath):'';
+}
+function setHovered(p){hoveredPath=p||'';$('sbHover').textContent=p?('Hovered: '+p):'';}
+function hueFor(s){let h=0;for(const c of String(s||''))h=(h*31+c.charCodeAt(0))>>>0;return h%360;}
+function fmtMtime(v){
+  if(v==null||v==='')return '—';
+  if(typeof v==='string')return v;
+  const n=Number(v); if(!isFinite(n)||n<=0)return '—';
+  const ms=n>1e15?n/1e6:n>1e12?n:n*1000;
+  const d=new Date(ms); return isNaN(d)?'—':d.toLocaleString();
+}
+function latestMtime(node){
+  if(!node||typeof node!=='object')return null;
+  for(const k of ['mtime_ns','modified_ns','mtime','modified','last_modified','lastModified']){if(node[k]!=null)return node[k];}
+  for(const c of node.children||[]){const m=latestMtime(c);if(m!=null)return m;}
+  return null;
+}
+function setTab(name){
+  document.querySelectorAll('nav.tabs button').forEach(b=>b.classList.toggle('active',b.dataset.tab===name));
+  document.querySelectorAll('section.tab').forEach(s=>s.classList.toggle('active',s.id==='tab-'+name));
+}
+document.querySelectorAll('nav.tabs button').forEach(b=>b.onclick=()=>setTab(b.dataset.tab));
+
 async function loadModels(){
   try{
     const d=await j('/api/models');
-    if(!d.models.length)throw new Error('no models found');
-    $('detectedBase').textContent='Detected at '+d.base_url+' — '+d.models.length+' model(s)';
-    $('baseUrl').value=''; $('model').value='';
+    if(!d.models||!d.models.length)throw new Error('no models found');
+    $('detectedBase').textContent='Detected at '+(d.base_url||'')+' — '+fmt(d.models.length)+' model(s)';
     $('manualLlm').style.display='none';
-    $('modelSelect').innerHTML=d.models.map(m=>
-      `<option value="${m.id}"${m.id===d.default?' selected':''}>${m.id}${m.loaded?' (loaded)':''}${m.context_length?' · '+fmt(m.context_length)+' ctx':''}</option>`).join('');
+    const glimmer=d.models.find(m=>/glimmer/i.test(m.id));
+    $('modelSelect').innerHTML=d.models.map(m=>`<option value="${esc(m.id)}"${m===glimmer?' selected':''}>${esc(m.id)}${m.loaded?' (loaded)':''}${m.context_length?' · '+fmt(m.context_length)+' ctx':''}</option>`).join('');
   }catch(e){
     $('detectedBase').textContent='No local LLM detected — enter manually:';
     $('manualLlm').style.display='block';
-    try{const c=await j('/api/config');$('baseUrl').value=c.llm_base_url;$('model').value=c.llm_model;}catch(_){}
+    $('modelSelect').innerHTML='';
   }
 }
 $('refreshModels').onclick=loadModels;
+
 async function poll(){
-  try{const s=await j('/api/status');$('status').textContent=`scan: ${s.status.scan} · advice: ${s.status.advice} · ${fmt(s.files)} files`;
-    const p=s.status.advice_progress||{done:0,total:0};
-    $('adviceProgressWrap').style.display=s.status.advice==='running'?'block':'none';
-    if(p.total){$('adviceProgress').value=100*p.done/p.total;
-      $('adviceProgressText').textContent=`Advice: batch ${p.done}/${p.total} (${Math.round(100*p.done/p.total)}%)`;}
-    if(s.status.scan==='done')renderResults();
-    if(s.status.advice==='done')renderResults();
-    if(s.status.scan==='running'||s.status.advice==='running')setTimeout(poll,500);
-  }catch(e){setTimeout(poll,2000)}
+  let s;
+  try{s=await j('/api/status');}catch(e){setTimeout(poll,2000);return;}
+  const inner=s.status||{};
+  const scan=inner.scan, advice=inner.advice;
+  const prog=inner.advice_progress||{done:0,total:0};
+  // Advice progress
+  $('adviceProgress').value=prog.total?100*prog.done/prog.total:0;
+  $('adviceProgressText').textContent=prog.total?`Advice: batch ${fmt(prog.done)}/${fmt(prog.total)} (${Math.round(100*prog.done/prog.total)}%)`:'';
+  $('adviceStatus').textContent=advice?('advice: '+advice):'';
+  // Scan progress
+  const bar=$('scanProgress');
+  if(scan==='running'){
+    bar.className='indeterminate'; bar.removeAttribute('aria-valuenow');
+    $('scanText').textContent='Scanning…';
+  }else if(scan==='hashing'){
+    bar.className='indeterminate'; bar.removeAttribute('aria-valuenow');
+    $('scanText').textContent='Hashing duplicates…';
+  }else if(scan==='done'){
+    bar.className=''; bar.style.width='100%'; bar.setAttribute('aria-valuenow','100');
+    $('scanText').textContent=scanStart?`Scan complete in ${((Date.now()-scanStart)/1000).toFixed(1)} seconds`:'Scan complete';
+  }else if(scan==='error'){
+    bar.className=''; bar.style.width='0%';
+    $('scanText').textContent='Scan error'+(inner.error?': '+inner.error:'');
+  }else{
+    bar.className=''; bar.style.width='0%'; $('scanText').textContent=inner.error?('Error: '+inner.error):'Idle';
+  }
+  if(scan==='hashing'||scan==='done'){
+    if(lastScanPhase!==scan){lastScanPhase=scan;loadTree();loadExtensions();}
+  }
+  if(scan==='done'&&lastScanPhase!=='done-results'){/* fallthrough below */}
+  if(scan==='done'&&lastScanPhase==='hashing'){lastScanPhase='done';loadResults();}
+  else if(scan==='done'&&lastScanPhase===null){lastScanPhase='done';loadResults();}
+  if(advice==='done'&&lastAdviceState!=='done'){lastAdviceState='done';loadResults();}
+  if(advice==='running')lastAdviceState='running';
+  if(scan==='running'||scan==='hashing'||advice==='running')setTimeout(poll,500);
 }
-$('scanBtn').onclick=async()=>{try{await j('/api/scan',{method:'POST',headers:{'Content-Type':'application/json'},
-  body:JSON.stringify({roots:$('roots').value.split('\n').map(s=>s.trim()).filter(Boolean),min_age_days:+$('minAge').value})});poll();}catch(e){alert(e.error||e)}};
-$('adviseBtn').onclick=async()=>{try{await j('/api/advise',{method:'POST',headers:{'Content-Type':'application/json'},
-  body:JSON.stringify({use_llm:$('useLlm').checked,only_ambiguous:$('onlyAmbiguous').checked,base_url:$('baseUrl').value||$('detectedBase').textContent.replace(/^Detected at /,'').split(' ')[0]||undefined,model:$('model').value||$('modelSelect').value||undefined})});poll();}catch(e){alert(e.error||e)}};
-async function search(){const d=await j('/api/files?q='+encodeURIComponent($('q').value)+'&limit=200');
-  $('fileCount').textContent=`${fmt(d.total)} matches`;
-  $('files').innerHTML=d.files.map(f=>`<tr><td>${f.path.replace(/</g,'&lt;')}</td><td>${mb(f.size)}</td><td>${f.ext}</td></tr>`).join('');}
-$('searchBtn').onclick=search; $('q').addEventListener('keydown',e=>{if(e.key==='Enter')search();});
-async function renderResults(){
-  const d=await j('/api/results');
-  $('summary').innerHTML=`<b>${fmt(d.file_count)} files</b> · ${mb(d.total_bytes)} · `+
-    `<b>${mb(d.duplicate_reclaimable)}</b> reclaimable in ${d.duplicate_groups.length} duplicate groups · ${d.candidates.length} candidates`+
-    (d.agent_summary&&d.agent_summary.candidates?` · 🤖 agent folders: <b>${d.agent_summary.candidates}</b> candidates (${mb((d.agent_summary.reclaimable_by_risk||{}).low||0)} low-risk)`:'');
-  const pct=d.total_bytes?100*d.duplicate_reclaimable/d.total_bytes:0;
-  $('healthfill').style.width=Math.min(100,pct)+'%';
-  $('healthText').textContent=pct>10?'Health: heavy duplication — duplicates alone reclaim '+pct.toFixed(1)+'% of scanned bytes.':pct>1?'Health: moderate duplication ('+pct.toFixed(1)+'%).':'Health: little duplication ('+pct.toFixed(1)+'%).';
-  $('dups').innerHTML=d.duplicate_groups.map(g=>{const keep=g.files.reduce((m,f)=>f.mtime_ns>m.mtime_ns?f:m,g.files[0]);
-    return `<p><b>${g.files.length}×</b> ${mb(g.size)}, reclaimable ${mb(g.reclaimable)} — SHA-256 ${g.sha256.slice(0,12)}…`+
-    (g.integrity==='corrupt'?` — <b style="color:var(--error)">⚠ CORRUPT: ${g.integrity_detail} (all copies identical)</b>`:
-     g.integrity==='ok'?` — ✓ integrity OK`:'')+`</p>`+
-    g.files.map(f=>`<div><code>${f.path.replace(/</g,'&lt;')}</code>${f.path===keep.path?' — <b>keep (most recent)</b>':''}</div>`).join('');}).join('')||'No duplicates.';
-  $('adviceError').textContent=d.advice_error||'';
-  renderAdvice(d.advice);
+
+$('scanBtn').onclick=async()=>{
+  const roots=$('roots').value.split(/[,\n]+/).map(x=>x.trim()).filter(Boolean);
+  if(!roots.length){alert('Enter at least one root path.');return;}
+  const body={roots,min_age_days:+$('minAge').value};
+  const mbVal=parseFloat($('minSizeMb').value);
+  if(isFinite(mbVal)&&mbVal>0)body.min_size_bytes=Math.round(mbVal*1048576);
+  scanStart=Date.now(); lastScanPhase=null; lastAdviceState=null; selectedNode=null; selectedPath=null;
+  try{await j('/api/scan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});poll();}
+  catch(e){alert(e.error||'Scan failed');}
+};
+
+$('adviseBtn').onclick=async()=>{
+  const body={use_llm:$('useLlm').checked,only_ambiguous:$('onlyAmbiguous').checked};
+  if($('manualLlm').style.display!=='none'){
+    if($('baseUrl').value)body.base_url=$('baseUrl').value;
+    if($('model').value)body.model=$('model').value;
+  }else{
+    if($('modelSelect').value)body.model=$('modelSelect').value;
+  }
+  lastAdviceState='running';
+  try{await j('/api/advise',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});poll();}
+  catch(e){alert(e.error||'Advice failed');}
+};
+
+async function loadTree(){
+  try{
+    const d=await j('/api/tree?depth=3');
+    treeRoots=d.roots||[];
+    renderFolderTable(treeRoots);
+    renderTreemap(treeRoots);
+  }catch(e){/* tree not available yet; next poll retries when phase changes */}
 }
-function oneClick(a){return a.action==='delete'&&a.risk==='low';}
+async function loadExtensions(){
+  try{
+    const d=await j('/api/extensions');
+    $('extTable').innerHTML=(d.extensions||[]).map(e=>`<tr><td><span class="swatch" style="background:hsl(${hueFor(e.extension)} 60% 50%)"></span>${esc(e.extension)}</td><td>${Number(e.percent||0).toFixed(1)}%</td><td>${mb(e.bytes)}</td><td>${fmt(e.count)}</td></tr>`).join('')||'<tr><td colspan="4" class="muted">No data.</td></tr>';
+  }catch(e){}
+}
+function flattenTree(nodes,parentBytes,depth,out){
+  for(const n of nodes||[]){
+    const filesArr=Array.isArray(n.files)?n.files:[];
+    const filesCount=n.count!=null&&n.folders!=null?Math.max(0,n.count-n.folders):filesArr.length;
+    out.push({node:n,parentBytes,depth,filesCount});
+    if(n.children)flattenTree(n.children,n.bytes,depth+1,out);
+  }
+  return out;
+}
+function renderFolderTable(roots){
+  const rows=flattenTree(roots,null,0,[]);
+  if(!rows.length){$('folderTable').innerHTML='<tr><td colspan="7" class="muted">No folders.</td></tr>';return;}
+  $('folderTable').innerHTML=rows.map(({node,parentBytes,depth,filesCount})=>{
+    const pct=parentBytes?100*(node.bytes||0)/parentBytes:100;
+    return `<tr class="clickable${selectedPath===node.path?' row-selected':''}" data-path="${esc(node.path)}" title="${esc(node.path)}"><td style="padding-left:${0.5+depth*1.2}em">${esc(node.name||node.path)}</td><td><span class="pctbar"><i style="width:${Math.min(100,Math.max(0,pct))}%"></i></span> ${pct.toFixed(1)}%</td><td>${mb(node.bytes)}</td><td>${fmt(node.count||0)}</td><td>${fmt(filesCount)}</td><td>${fmt(node.folders||0)}</td><td>${esc(fmtMtime(latestMtime(node)))}</td></tr>`;
+  }).join('');
+  $('folderTable').querySelectorAll('tr.clickable').forEach(tr=>{
+    tr.onclick=()=>{const found=flattenTree(roots,null,0,[]).find(r=>r.node.path===tr.dataset.path);selectNode(found?found.node:null);};
+    tr.onmouseenter=()=>setHovered(tr.dataset.path);
+    tr.onmouseleave=()=>setHovered('');
+  });
+}
+function selectNode(node){
+  selectedNode=node; selectedPath=node?node.path:null;
+  document.querySelectorAll('#folderTable tr.clickable').forEach(tr=>tr.classList.toggle('row-selected',tr.dataset.path===selectedPath));
+  document.querySelectorAll('.tm-node,.tm-leaf').forEach(el=>el.classList.toggle('selected',el.dataset.path===selectedPath));
+  setStatusBar();
+}
+/* Squarified treemap */
+function worstAspect(row,side){
+  const sum=row.reduce((s,i)=>s+i.area,0);
+  if(!sum||!side)return 1e9;
+  const thick=sum/side, maxA=Math.max(...row.map(i=>i.area)), minA=Math.min(...row.map(i=>i.area));
+  return Math.max(maxA/(thick*thick),thick*thick/maxA,minA/(thick*thick),thick*thick/minA);
+}
+function squarify(items,x,y,w,h){
+  const total=items.reduce((s,i)=>s+i.value,0);
+  if(!total||w<=0||h<=0)return [];
+  const scale=(w*h)/total;
+  let remaining=items.filter(i=>(i.value||0)>0).map(i=>({...i,area:i.value*scale})).sort((a,b)=>b.area-a.area);
+  const rects=[]; let cx=x,cy=y,cw=w,ch=h;
+  while(remaining.length){
+    const short=Math.min(cw,ch); let row=[],rowArea=0;
+    while(remaining.length){
+      const next=remaining[0];
+      if(row.length&&worstAspect([...row,next],short)>worstAspect(row,short))break;
+      row.push(next); rowArea+=next.area; remaining.shift();
+    }
+    if(cw>=ch){
+      const stripW=rowArea/ch; let yy=cy;
+      for(const it of row){const ih=it.area/stripW;rects.push({item:it,x:cx,y:yy,w:stripW,h:ih});yy+=ih;}
+      cx+=stripW; cw-=stripW;
+    }else{
+      const stripH=rowArea/cw; let xx=cx;
+      for(const it of row){const iw=it.area/stripH;rects.push({item:it,x:xx,y:cy,w:iw,h:stripH});xx+=iw;}
+      cy+=stripH; ch-=stripH;
+    }
+  }
+  return rects;
+}
+function renderTreemap(roots){
+  const el=$('treemap'); el.innerHTML='';
+  if(!roots||!roots.length){el.innerHTML='<p class="muted" style="padding:1rem">Scan to populate.</p>';return;}
+  const W=el.clientWidth||900,H=el.clientHeight||480;
+  const layoutItems=roots.filter(r=>(r.bytes||0)>0).map(r=>({key:r.path,value:r.bytes,node:r,kind:'folder'}));
+  if(!layoutItems.length)return;
+  for(const rect of squarify(layoutItems,0,0,W,H))drawTmNode(rect.item.node,rect,el);
+}
+function tmColor(node,isFile){return `hsl(${hueFor(isFile?(node.ext||node.path):node.path)} 55% ${isFile?38:32}%)`;}
+function drawTmNode(node,rect,parent){
+  const d=document.createElement('div'); d.className='tm-node'; d.dataset.path=node.path;
+  d.style.cssText=`left:${rect.x}px;top:${rect.y}px;width:${Math.max(1,rect.w)}px;height:${Math.max(1,rect.h)}px;background:${tmColor(node,false)}`;
+  d.title=node.path;
+  if(selectedPath===node.path)d.classList.add('selected');
+  const label=document.createElement('div'); label.className='tm-label'; label.textContent=`${node.name||node.path} · ${mb(node.bytes||0)}`;
+  d.appendChild(label); parent.appendChild(d);
+  const items=[];
+  for(const c of node.children||[])if((c.bytes||0)>0)items.push({key:c.path,value:c.bytes,node:c,kind:'folder'});
+  for(const f of node.files||[])if((f.bytes||0)>0)items.push({key:f.path,value:f.bytes,node:f,kind:'file'});
+  if(!items.length){
+    const leaf=document.createElement('div'); leaf.className='tm-leaf'; leaf.dataset.path=node.path;
+    leaf.textContent=`${node.name||node.path} · ${mb(node.bytes||0)}`; leaf.title=node.path; d.appendChild(leaf); wireTm(leaf,node); return;
+  }
+  // Children occupy the area below the label bar.
+  const inset=20;
+  const inner={x:rect.x,y:rect.y+inset,w:rect.w,h:Math.max(1,rect.h-inset)};
+  for(const r of squarify(items,0,0,inner.w,inner.h)){
+    const abs={x:r.x,y:r.y+inset,w:r.w,h:r.h};
+    if(r.item.kind==='file')drawTmFile(r.item.node,abs,d);else drawTmNode(r.item.node,abs,d);
+  }
+  wireTm(d,node);
+}
+function drawTmFile(file,rect,parent){
+  const d=document.createElement('div'); d.className='tm-leaf'; d.dataset.path=file.path;
+  d.style.cssText=`left:${rect.x}px;top:${rect.y}px;width:${Math.max(1,rect.w)}px;height:${Math.max(1,rect.h)}px;background:${tmColor(file,true)}`;
+  d.title=file.path; d.textContent=`${file.name||file.path} · ${mb(file.bytes||0)}`;
+  if(selectedPath===file.path)d.classList.add('selected');
+  parent.appendChild(d); wireTm(d,file);
+}
+function wireTm(el,node){
+  el.onmouseenter=()=>setHovered(node.path);
+  el.onmouseleave=()=>setHovered('');
+  el.onclick=e=>{e.stopPropagation();selectNode(node);};
+}
+
+async function loadFiles(){
+  try{
+    const d=await j(`/api/files?q=${encodeURIComponent(fileQuery)}&offset=${fileOffset}&limit=100&sort=size`);
+    $('fileCount').textContent=`${fmt(d.total)} matches · page ${fmt(fileOffset/100+1)}`;
+    $('files').innerHTML=(d.files||[]).map(f=>`<tr class="clickable" data-path="${esc(f.path)}"><td>${esc(f.path)}</td><td>${mb(f.size)}</td><td>${esc(f.ext||'')}</td><td>${esc(fmtMtime(f.mtime_ns))}</td></tr>`).join('')||'<tr><td colspan="4" class="muted">No files.</td></tr>';
+    $('files').querySelectorAll('tr.clickable').forEach(tr=>{tr.onmouseenter=()=>setHovered(tr.dataset.path);tr.onmouseleave=()=>setHovered('');});
+    $('prevBtn').disabled=fileOffset===0; $('nextBtn').disabled=fileOffset+100>=d.total;
+  }catch(e){}
+}
+function doSearch(){fileQuery=$('q').value.trim();fileOffset=0;loadFiles();}
+$('searchBtn').onclick=doSearch;
+$('q').addEventListener('keydown',e=>{if(e.key==='Enter')doSearch();});
+$('prevBtn').onclick=()=>{fileOffset=Math.max(0,fileOffset-100);loadFiles();};
+$('nextBtn').onclick=()=>{fileOffset+=100;loadFiles();};
+
+async function loadResults(){
+  try{results=await j('/api/results');}catch(e){return;}
+  sizeByPath={};
+  for(const a of results.advice||[])sizeByPath[a.path]=a.size||0;
+  for(const c of results.candidates||[])sizeByPath[c.path]=c.size||0;
+  for(const g of results.duplicate_groups||[])for(const f of g.files||[])sizeByPath[f.path]=f.size||0;
+  $('sumTotal').textContent=mb(results.total_bytes);
+  $('sumUsed').textContent=mb(results.total_bytes);
+  const lowRiskCands=(results.candidates||[]).filter(c=>c.risk==='low').reduce((s,c)=>s+(c.reclaimable??c.size??0),0);
+  $('sumReclaim').textContent=mb((results.duplicate_reclaimable||0)+lowRiskCands);
+  $('sumFiles').textContent=fmt(results.file_count||0);
+  $('sumDups').textContent=fmt((results.duplicate_groups||[]).length);
+  $('sumCands').textContent=fmt((results.candidates||[]).length);
+  if(selectedNode==null)setStatusBar();
+  renderDuplicates(results.duplicate_groups||[]);
+  renderCandidates(results.candidates||[]);
+  renderBundles(results.bundles||[]);
+  renderAdvice(results.advice||[]);
+  if(results.agent_summary&&results.agent_summary.candidates)$('adviceError').textContent=`Agent summary: ${fmt(results.agent_summary.candidates)} candidates`;
+}
+
+function renderDuplicates(groups){
+  if(!groups.length){$('dups').innerHTML='<p class="muted">No duplicates.</p>';return;}
+  $('dups').innerHTML=groups.map(g=>{
+    const keep=(g.files||[]).reduce((m,f)=>((f.mtime_ns??0)>(m.mtime_ns??0)?f:m),(g.files||[])[0]);
+    return `<div class="dup-group"><p><b>${fmt((g.files||[]).length)}×</b> ${mb(g.size)}, reclaimable ${mb(g.reclaimable)} — SHA-256 ${esc(String(g.sha256||'').slice(0,12))}…`+
+      (g.integrity==='corrupt'?` — <b class="error">⚠ CORRUPT: ${esc(g.integrity_detail||'')} (all copies identical)</b>`:
+       g.integrity==='ok'?` — ✓ integrity OK`:'')+`</p>`+
+      (g.files||[]).map(f=>`<div><code>${esc(f.path)}</code>${f.path===keep.path?' — <span class="badge keep">keep (most recent)</span>':''}</div>`).join('')+`</div>`;
+  }).join('');
+}
+function renderCandidates(cands){
+  if(!cands.length){$('candidates').innerHTML='<p class="muted">No candidates.</p>';return;}
+  $('candidates').innerHTML=cands.map(c=>`<div class="cand-item"><span class="badge ${esc(c.risk||'')}">${esc(c.risk||'')}</span> <b>${esc(c.kind||'')}</b> ${mb(c.size)} · reclaimable ${mb(c.reclaimable??c.size)}${c.template?' <span class="badge template">TEMPLATE</span>':''}${c.integrity==='corrupt'?' <b class="error">⚠ corrupt</b>':''}<br><code>${esc(c.path)}</code>${c.keeper?`<br><span class="muted">Keeper (most recent): <code>${esc(c.keeper)}</code></span>`:''}<br><em>${esc(c.reason||'')}</em> <button class="small" onclick="delItem(${JSON.stringify(c)})">Delete…</button> <button class="small" onclick="showCmdFor('${esc(c.path)}')">Show delete command</button></div>`).join('');
+}
+function renderBundles(bundles){
+  if(!bundles.length){$('bundles').innerHTML='<p class="muted">No bundles yet.</p>';return;}
+  $('bundles').innerHTML=bundles.map(b=>`<label><input type="checkbox" value="${esc(b.id)}" data-bundle='${esc(JSON.stringify(b))}'>
+    <span><b>${esc(b.label||b.id)}</b> · ${esc(b.kind||'')} · ${fmt(b.count||0)} files · ${mb(b.bytes||0)}<br>
+    <span class="muted">Risks: low ${fmt(b.risks?.low||0)}, medium ${fmt(b.risks?.medium||0)}</span></span></label>`).join('');
+}
+$('deleteBundlesBtn').onclick=()=>{
+  const checked=[...$('bundles').querySelectorAll('input[type=checkbox]:checked')];
+  if(!checked.length){alert('Select at least one bundle.');return;}
+  const seen=new Set(),paths=[];
+  for(const cb of checked){try{for(const p of JSON.parse(cb.dataset.bundle).paths||[])if(!seen.has(p)){seen.add(p);paths.push(p);}}catch(e){}}
+  if(!paths.length){alert('Selected bundles have no paths.');return;}
+  doDelete(paths.map(p=>({path:p,size:sizeByPath[p]||0,risk:'unknown',kind:'bundle'})),false);
+};
+
 let pending=null;
 function askConfirm(items,why){
   pending=items;
-  $('confirmText').textContent=why+` (${items.length} file${items.length>1?'s':''}, ${mb(items.reduce((s,a)=>s+a.size,0))})`;
-  $('confirmList').innerHTML=items.map(a=>`<li><code>${a.path.replace(/</g,'&lt;')}</code> — ${a.risk} risk, ${a.kind}</li>`).join('');
-  $('confirmCmd').textContent='rm -- '+items.map(a=>"'" + a.path.replace(/'/g,"'\\''") + "'").join(' ');
+  $('confirmText').textContent=why+` (${fmt(items.length)} file${items.length!==1?'s':''}, ${mb(items.reduce((s,a)=>s+(a.size||0),0))})`;
+  $('confirmList').innerHTML=items.map(a=>`<li><code>${esc(a.path)}</code> — ${esc(a.risk||'')} risk, ${esc(a.kind||'')}</li>`).join('');
+  $('confirmCmd').textContent='Loading delete command…';
   $('confirm').showModal();
+  j('/api/commands',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({paths:items.map(a=>a.path)})})
+    .then(d=>{$('confirmCmd').textContent=d.commands?d.commands.posix+'\n\n'+d.commands.powershell:'';})
+    .catch(()=>{$('confirmCmd').textContent='rm -- '+items.map(a=>"'"+a.path.replace(/'/g,"'\\''")+"'").join(' ');});
 }
 $('cancelConfirm').onclick=()=>$('confirm').close();
-$('doConfirm').onclick=async()=>{$('confirm').close();await doDelete(pending,true);pending=null;};
+$('doConfirm').onclick=async()=>{$('confirm').close();const items=pending;pending=null;if(items)await doDelete(items,true);};
 async function doDelete(items,confirm){
-  try{const d=await j('/api/delete',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({paths:items.map(a=>a.path),confirm})});
-    alert(`Deleted ${d.results.filter(r=>r.ok).length}/${d.results.length} file(s).`);renderResults();}
-  catch(e){if(e.error==='confirmation_required'){askConfirm(items,'The server requires confirmation: '+e.reason);}else alert(e.error||'Delete failed');}
+  try{
+    const d=await j('/api/delete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({paths:items.map(a=>a.path),confirm})});
+    alert(`Deleted ${fmt(d.results.filter(r=>r.deleted).length)}/${fmt(d.results.length)} file(s).`);
+    loadResults(); loadTree(); loadExtensions();
+  }catch(e){
+    if(e.error==='confirmation_required')askConfirm(items,'The server requires confirmation: '+(e.reason||''));
+    else alert(e.error||'Delete failed');
+  }
 }
+function oneClick(a){return a.action==='delete'&&a.risk==='low';}
+async function delItem(a){
+  // One-click gate is exactly action==='delete' && risk==='low'; everything else
+  // is attempted without confirm so the server's 409 confirmation_required flow
+  // opens the dialog and the retry carries confirm:true.
+  await doDelete([a],false);
+}
+async function delBulk(items){await doDelete(items,false);}
+async function showCmdFor(path){
+  try{
+    const d=await j('/api/commands',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({paths:[path]})});
+    $('cmdText').textContent=d.commands?d.commands.posix+'\n\n'+d.commands.powershell:'';
+    $('cmdShell').textContent='Shell: '+(d.shell||'');
+    $('cmdDialog').showModal();
+  }catch(e){alert(e.error||'Command preview failed');}
+}
+$('closeCmd').onclick=()=>$('cmdDialog').close();
+
 function renderAdvice(advice){
-  const box=$('advice'); if(!advice.length){box.innerHTML='<p>No advice yet — scan first, then ask for advice.</p>';return;}
+  const box=$('advice');
+  if(!advice.length){box.innerHTML='<p class="muted">No advice yet — scan first, then ask for advice.</p>';return;}
   let html='';
   for(const risk of ['low','medium','high','forbidden']){
     for(const kind of ['duplicate','unique']){
       const items=advice.filter(a=>a.risk===risk&&a.kind===kind);
       if(!items.length)continue;
-      html+=`<h3><span class="badge ${risk}">${risk}</span> ${kind} (${items.length})</h3>`;
+      html+=`<h3><span class="badge ${risk}">${risk}</span> ${kind} (${fmt(items.length)})</h3>`;
       for(const a of items){
-        html+=`<div><b>${a.action}</b> <span class="badge ${a.risk}">${a.risk}</span> ${mb(a.size)} · ${a.source} · confidence ${a.confidence}${a.integrity==='corrupt'?' · <b style="color:var(--error)">⚠ corrupt (all copies identical)</b>':''}<br>
-        <code>${a.path.replace(/</g,'&lt;')}</code><br>${a.keeper?`Keep (most recent): <code>${a.keeper.replace(/</g,'&lt;')}</code><br>`:''}<em>${(a.reason||'').replace(/</g,'&lt;')}</em><br>
-        ${a.action==='delete'?(oneClick(a)?`<button onclick="delOne(${JSON.stringify(a)})">Delete</button>`:`<button onclick="delOne(${JSON.stringify(a)})">Delete (confirm)…</button>`):''}
-        <button onclick="showCmd(${JSON.stringify(a)})">Show delete command</button></div><hr>`;
+        html+=`<div class="advice-item"><span class="badge action-${esc(a.action)}">${esc(a.action)}</span> <span class="badge ${esc(a.risk)}">${esc(a.risk)}</span> ${mb(a.size)} · ${esc(a.source||'')} · confidence ${esc(a.confidence??'—')}${a.template?' <span class="badge template">TEMPLATE</span>':''}${a.integrity==='corrupt'?' <b class="error">⚠ corrupt (all copies identical)</b>':''}<br>
+        <code>${esc(a.path)}</code>${a.keeper?`<br><span class="muted">Keeper (most recent): <code>${esc(a.keeper)}</code></span>`:''}<br><em>${esc(a.reason||'')}</em>`;
+        if(a.factors)html+=`<ul class="factors">${Object.entries(a.factors).map(([k,v])=>`<li>${esc(k)}: ${esc(String(v))}</li>`).join('')}</ul>`;
+        if(a.action==='delete')html+=`<br><button class="small" onclick="delItem(${JSON.stringify(a)})">${oneClick(a)?'Delete':'Delete (confirm)…'}</button>`;
+        html+=` <button class="small" onclick="showCmdFor(${JSON.stringify(a.path)})">Show delete command</button></div>`;
       }
       const del=items.filter(a=>a.action==='delete');
-      if(del.length>1)html+=`<button onclick="delBulk(${JSON.stringify(del)})">Delete all ${del.length} in this group…</button>`;
+      if(del.length>1)html+=`<button onclick="delBulk(${JSON.stringify(del)})">Delete all ${fmt(del.length)} in this group…</button>`;
     }
   }
-  box.innerHTML=html;
+  box.innerHTML=html||'<p class="muted">No advice.</p>';
 }
-async function delOne(a){ if(oneClick(a)){await doDelete([a],false);} else askConfirm([a],'Risky or unique-file delete.'); }
-async function delBulk(items){ askConfirm(items,'Bulk delete.'); }
-async function showCmd(a){const d=await j('/api/commands',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({paths:[a.path]})});alert(d.posix+'\n\n'+d.powershell);}
-loadModels(); poll();
+loadModels(); poll(); loadFiles();
 </script></body></html>

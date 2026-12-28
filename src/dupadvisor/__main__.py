@@ -12,6 +12,22 @@ from dupadvisor.llm import algorithmic_advice, ask_llm
 from dupadvisor.scanner import find_duplicates, walk_files
 
 
+def _parse_min_size(text: str) -> int:
+    """Human size: plain bytes, or ``k``/``M``/``G`` suffix (1024-based)."""
+    factors = {
+        "": 1,
+        "b": 1,
+        "k": 1024,
+        "kb": 1024,
+        "m": 1024**2,
+        "mb": 1024**2,
+        "g": 1024**3,
+        "gb": 1024**3,
+    }
+    suffix = "".join(ch for ch in text.lower() if not ch.isdigit() and ch != ".")
+    return int(float("".join(ch for ch in text if ch.isdigit() or ch == ".")) * factors[suffix])
+
+
 def _emit(payload) -> None:
     sys.stdout.write(json.dumps(payload, indent=2) + "\n")
 
@@ -27,6 +43,12 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("roots", nargs="+")
         p.add_argument("--workers", type=int, default=8)
         p.add_argument("--min-age-days", type=float, default=0.0)
+        p.add_argument(
+            "--min-size",
+            type=_parse_min_size,
+            default=0,
+            help="ignore candidates smaller than this (e.g. 100k, 1M)",
+        )
         if name == "advise":
             p.add_argument("--no-llm", action="store_true")
             p.add_argument("--model", default=None)
@@ -65,7 +87,7 @@ def main(argv: list[str] | None = None) -> int:
             }
         )
     else:
-        candidates = build_candidates(entries, groups, args.min_age_days)
+        candidates = build_candidates(entries, groups, args.min_age_days, min_size=args.min_size)
         advice, error = (
             (algorithmic_advice(candidates), None)
             if args.no_llm

@@ -17,7 +17,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from dupadvisor.classify import agent_summary, build_candidates, is_system_path
+from dupadvisor.classify import (
+    agent_summary,
+    build_bundles,
+    build_candidates,
+    is_system_path,
+)
 from dupadvisor.commands import delete_commands, preferred_shell
 from dupadvisor.integrity import annotate_integrity
 from dupadvisor.llm import algorithmic_advice, ask_llm, discover_local
@@ -45,10 +50,12 @@ class AppState:
         self.cache_path = cache_path or os.path.join(
             tempfile.gettempdir(), "dupadvisor-hash-cache.json"
         )
+        self.min_age_days = 0.0
+        self.min_size = 0
 
-    def start_scan(self, roots, excludes, min_age_days, workers):
+    def start_scan(self, roots, excludes, min_age_days, workers, min_size=0):
         with self.lock:
-            if self.status["scan"] == "running":
+            if self.status["scan"] in ("running", "hashing"):
                 return False
             self.status.update({"scan": "running", "advice": "idle"})
             self.roots, self.entries, self.groups, self.candidates, self.advice = (
@@ -59,26 +66,47 @@ class AppState:
                 [],
             )
             self.advice_error = None
+            self.min_age_days, self.min_size = min_age_days, min_size
         threading.Thread(
-            target=self._scan, args=(list(roots), excludes, min_age_days, workers), daemon=True
+            target=self._scan,
+            args=(list(roots), excludes, min_age_days, workers, min_size),
+            daemon=True,
         ).start()
         return True
 
-    def _scan(self, roots, excludes, min_age_days, workers):
+    def _scan(self, roots, excludes, min_age_days, workers, min_size=0):
+        # Phase 1: walk only (WizTree-style instant listing, no hashing).
+        # Entries are published as soon as the walk finishes so the file
+        # view and treemap work while duplicate hashing runs in phase 2.
         try:
             entries = walk_files(roots, excludes)
+            with self.lock:
+                self.entries = entries
+                self.scanned_at = datetime.now().isoformat(timespec="seconds")
+                self.status["scan"] = "hashing"
+        except Exception as exc:  # surfaced to UI, not swallowed
+            with self.lock:
+                self.status.update({"scan": "error", "error": str(exc)})
+            return
+        try:
             cache = load_cache(self.cache_path)
             groups = find_duplicates(entries, workers=workers, cache=cache)
             annotate_integrity(groups)
             save_cache(self.cache_path, cache)
             with self.lock:
-                self.entries, self.groups = entries, groups
-                self.candidates = build_candidates(entries, groups, min_age_days)
-                self.scanned_at = datetime.now().isoformat(timespec="seconds")
+                self.groups = groups
+                self.candidates = build_candidates(entries, groups, min_age_days, min_size=min_size)
                 self.status["scan"] = "done"
         except Exception as exc:  # surfaced to UI, not swallowed
             with self.lock:
                 self.status.update({"scan": "error", "error": str(exc)})
+
+    def rebuild_candidates(self) -> None:
+        """Recompute candidates after deletes, with the scan's filters."""
+        with self.lock:
+            entries, groups = list(self.entries), list(self.groups)
+            min_age_days, min_size = self.min_age_days, self.min_size
+        self.candidates = build_candidates(entries, groups, min_age_days, min_size=min_size)
 
     def start_advise(self, use_llm, base_url, model, only_ambiguous=True):
         with self.lock:
@@ -116,6 +144,67 @@ class AppState:
         except Exception as exc:
             with self.lock:
                 self.status.update({"advice": "error", "error": str(exc)})
+
+
+def build_tree(entries: list[FileEntry], roots: list[str], max_depth: int = 3) -> list[dict]:
+    """Directory tree aggregated from entry sizes.
+
+    Each node: {path, name, bytes, count, folders, children, files}.
+    ``children`` are subdirectories down to ``max_depth``; at that depth
+    ``files`` holds individual files (largest first, capped at 200) so
+    the treemap can render large single files as their own rectangles.
+    """
+
+    def new_node(path: str, name: str) -> dict:
+        return {
+            "path": path,
+            "name": name,
+            "bytes": 0,
+            "count": 0,
+            "folders": 0,
+            "children": [],
+            "files": [],
+            "_dirs": {},
+        }
+
+    def convert(node: dict, depth: int) -> dict:
+        folders = 0
+        children = []
+        for child in node["_dirs"].values():
+            converted = convert(child, depth + 1)
+            folders += 1 + converted["folders"]
+            children.append(converted)
+        children.sort(key=lambda c: -c["bytes"])
+        out = {k: v for k, v in node.items() if k != "_dirs"}
+        out["folders"] = folders
+        out["children"] = children
+        out["bytes"] += sum(c["bytes"] for c in children)
+        out["count"] += sum(c["count"] for c in children)
+        if depth < max_depth:
+            out.pop("files", None)
+        else:
+            out["files"] = sorted(out.get("files", []), key=lambda f: -f["bytes"])[:200]
+        return out
+
+    result = []
+    for root in roots:
+        root_node = new_node(root, Path(root).name or root)
+        for entry in entries:
+            try:
+                rel = Path(entry.path).relative_to(root).parts
+            except ValueError:
+                continue
+            node = root_node
+            for part in rel[:-1]:
+                node = node["_dirs"].setdefault(
+                    str(Path(node["path"]) / part), new_node(str(Path(node["path"]) / part), part)
+                )
+            node["bytes"] += entry.size
+            node["count"] += 1
+            if len(rel) - 1 >= max_depth:
+                node["files"].append({"path": entry.path, "name": rel[-1], "bytes": entry.size})
+        result.append(convert(root_node, 0))
+    return result
 
 
 def _requires_confirm(state: AppState, paths: list[str]) -> tuple[bool, str]:
@@ -170,8 +259,9 @@ def execute_delete(state: AppState, paths: list[str], confirm: bool) -> tuple[in
                 for g in state.groups
             ]
             state.groups = [g for g in state.groups if len(g.files) > 1]
-            state.candidates = build_candidates(state.entries, state.groups)
             state.advice = []
+        if deleted:
+            state.rebuild_candidates()
     return 200, {"results": results, "commands": delete_commands(paths), "shell": preferred_shell()}
 
 
@@ -249,10 +339,45 @@ class Handler(BaseHTTPRequestHandler):
                         "duplicate_groups": [g.to_dict() for g in self.state.groups],
                         "duplicate_reclaimable": sum(g.reclaimable for g in self.state.groups),
                         "candidates": [c.to_dict() for c in self.state.candidates],
+                        "bundles": build_bundles(self.state.candidates),
                         "advice": list(self.state.advice),
                         "agent_summary": agent_summary(self.state.candidates),
                     },
                 )
+        if parsed.path == "/api/tree":
+            # Directory tree aggregated from entry sizes, depth-limited.
+            # Node: {path, name, bytes, count, files, folders, children}.
+            try:
+                max_depth = max(1, min(5, int(query.get("depth", ["3"])[0])))
+            except ValueError:
+                max_depth = 3
+            with self.state.lock:
+                entries = list(self.state.entries)
+                roots = list(self.state.roots)
+            tree = build_tree(entries, roots, max_depth)
+            return self._json(200, {"roots": tree})
+        if parsed.path == "/api/extensions":
+            with self.state.lock:
+                entries = list(self.state.entries)
+            by_ext: dict[str, dict] = {}
+            for entry in entries:
+                slot = by_ext.setdefault(entry.ext or "(no extension)", {"bytes": 0, "count": 0})
+                slot["bytes"] += entry.size
+                slot["count"] += 1
+            total = sum(e.size for e in entries) or 1
+            rows = [
+                {
+                    "extension": ext,
+                    "percent": round(100 * slot["bytes"] / total, 1),
+                    "bytes": slot["bytes"],
+                    "count": slot["count"],
+                }
+                for ext, slot in by_ext.items()
+            ]
+            rows.sort(key=lambda r: -r["bytes"])
+            return self._json(
+                200, {"total_bytes": sum(e.size for e in entries), "extensions": rows}
+            )
         if parsed.path == "/api/files":
             needle = query.get("q", [""])[0].lower()
             try:
@@ -266,6 +391,8 @@ class Handler(BaseHTTPRequestHandler):
                     for e in self.state.entries
                     if not needle or needle in e.path.lower()
                 ]
+            if query.get("sort", ["path"])[0] == "size":
+                files.sort(key=lambda f: -f["size"])
             return self._json(
                 200,
                 {
@@ -291,6 +418,7 @@ class Handler(BaseHTTPRequestHandler):
                 body.get("excludes"),
                 float(body.get("min_age_days", 0)),
                 int(body.get("workers", 8)),
+                min_size=int(body.get("min_size_bytes", 0)),
             ):
                 return self._json(409, {"error": "Scan already running."})
             return self._json(202, {"status": "running"})

@@ -22,12 +22,18 @@ from dupadvisor.classify import Candidate
 SYSTEM_PROMPT = (
     "You advise on deleting files to save disk space. You NEVER delete "
     "anything yourself and you do not see file contents. Base your advice "
-    "only on the metadata given. Prefer keeping unique documents, code and "
-    "photos; deleting exact duplicate extras, temp/cache files and old "
-    "re-downloadable media is usually safe. Reply with ONLY a JSON array: "
+    "only on the metadata given. First evaluate each file factor by factor, "
+    "then decide. Prefer keeping unique documents, code and photos; "
+    "deleting exact duplicate extras, temp/cache files and old "
+    "re-downloadable media is usually safe. Template/session copies "
+    "(identical bytes in another project instance) may break that project "
+    "when deleted, so prefer review for them. Reply with ONLY a JSON array: "
     '[{"path": str, "action": "delete"|"keep"|"review", "reason": str, '
-    '"confidence": 0.0-1.0}]. One item per input file, using its exact path.'
+    '"confidence": 0.0-1.0, "factors": {"regenerable": bool, '
+    '"user_content": bool, "only_copy": bool, "superseded": bool, '
+    '"template_copy": bool}}]. One item per input file, using its exact path.'
 )
+_FACTOR_KEYS = ("regenerable", "user_content", "only_copy", "superseded", "template_copy")
 
 
 @dataclass(frozen=True)
@@ -41,6 +47,8 @@ class Advice:
     size: int
     source: str  # "llm" | "algorithmic"
     keeper: str | None = None
+    factors: dict | None = None
+    template: bool = False
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -67,6 +75,8 @@ def algorithmic_advice(candidates: list[Candidate]) -> list[Advice]:
                 cand.size,
                 "algorithmic",
                 cand.keeper,
+                None,
+                cand.template,
             )
         )
     return out
@@ -102,6 +112,14 @@ def _validate(
         except (TypeError, ValueError):
             confidence = 0.5
         reason = str(item.get("reason", ""))[:500]
+        raw_factors = item.get("factors")
+        factors = None
+        if isinstance(raw_factors, dict):
+            factors = {
+                key: bool(raw_factors[key])
+                for key in _FACTOR_KEYS
+                if key in raw_factors and isinstance(raw_factors[key], bool)
+            }
         out.append(
             Advice(
                 path,
@@ -113,6 +131,8 @@ def _validate(
                 cand.size,
                 "llm",
                 cand.keeper,
+                factors,
+                cand.template,
             )
         )
     return out
@@ -328,6 +348,7 @@ def ask_llm(
                                 "kind": c.kind,
                                 "risk": c.risk,
                                 "keeper": c.keeper,
+                                "template_copy": c.template,
                                 "algorithmic_reason": c.reason,
                             }
                             for c in batch

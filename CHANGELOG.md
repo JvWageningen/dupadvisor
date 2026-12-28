@@ -1,5 +1,36 @@
 # Changelog
 
+## 2026-12-28 — WizTree-style UI, template safeguard, min-size, bundles
+
+- **Template/session safeguard**: duplicate groups spanning distinct
+  Codex `YYYY-MM-DD/<id>` session roots (or identical suffixes below a
+  single diverging directory level) are `medium` with `template: true` —
+  never one-click. Verified on real Documents/Downloads (`--min-size
+  100k`): 199 template candidates, 654.0 MB, all confirm-gated.
+- **Min-size filter**: `--min-size` CLI flag (`100k`, `1M`, `1G`) and
+  `min_size_bytes` in `POST /api/scan`; excludes sub-threshold
+  candidates only — files stay visible in listings. 15,696 → 848
+  candidates on Documents/Downloads at 100 KiB.
+- **Two-phase scan**: walk publishes entries instantly (`running` →
+  `hashing` → `done`); tree/extensions/file views work while hashing
+  runs. New `GET /api/tree` (depth-limited directory aggregation) and
+  `GET /api/extensions`; `GET /api/files` gains `sort=size`.
+- **Bundles**: `build_bundles` groups candidates into directory bundles
+  (≥3 candidates or ≥1 MiB) plus all-low-duplicates and superseded
+  bundles; `GET /api/results` includes them for batch delete.
+- **LLM factor evaluation**: prompt requires a `factors` object per
+  item (regenerable, user_content, only_copy, superseded,
+  template_copy) evaluated before deciding; validated through the
+  unchanged algorithmic safety caps; `Advice` carries `factors` and
+  `template`.
+- **WizTree-style UI**: dark theme; top Select/Scan bar with
+  min-size input; Selection summary; Tree View (folder table with
+  % of Parent bars, extension table with swatches, squarified treemap)
+  / File View / Advice / About tabs; status bar; template badges and
+  bundle batch delete.
+- Verified: 40 tests pass, JS syntax check OK, live HTTP scan of
+  Documents + Downloads reproduced CLI counts exactly.
+
 ## 2026-12-28 — flag superseded versions and extracted installers
 
 - `find_superseded`: installer/archive files with a dotted version whose
