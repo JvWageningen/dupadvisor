@@ -78,20 +78,33 @@ class AppState:
             with self.lock:
                 self.status.update({"scan": "error", "error": str(exc)})
 
-    def start_advise(self, use_llm, base_url, model):
+    def start_advise(self, use_llm, base_url, model, only_ambiguous=True):
         with self.lock:
             if not self.candidates or self.status["advice"] == "running":
                 return False
             self.status["advice"] = "running"
-        threading.Thread(target=self._advise, args=(use_llm, base_url, model), daemon=True).start()
+            self.status["advice_progress"] = {"done": 0, "total": 0}
+        threading.Thread(
+            target=self._advise, args=(use_llm, base_url, model, only_ambiguous), daemon=True
+        ).start()
         return True
 
-    def _advise(self, use_llm, base_url, model):
+    def _advise(self, use_llm, base_url, model, only_ambiguous=True):
+        def on_progress(done: int, total: int) -> None:
+            with self.lock:
+                self.status["advice_progress"] = {"done": done, "total": total}
+
         try:
             with self.lock:
                 candidates = list(self.candidates)
             if use_llm:
-                advice, error = ask_llm(candidates, base_url=base_url or None, model=model or None)
+                advice, error = ask_llm(
+                    candidates,
+                    base_url=base_url or None,
+                    model=model or None,
+                    only_ambiguous=only_ambiguous,
+                    on_progress=on_progress,
+                )
             else:
                 advice, error = algorithmic_advice(candidates), None
             with self.lock:
@@ -280,7 +293,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(202, {"status": "running"})
         if parsed.path == "/api/advise":
             if not self.state.start_advise(
-                bool(body.get("use_llm", True)), body.get("base_url"), body.get("model")
+                bool(body.get("use_llm", True)),
+                body.get("base_url"),
+                body.get("model"),
+                bool(body.get("only_ambiguous", True)),
             ):
                 return self._json(409, {"error": "No candidates, or advice already running."})
             return self._json(202, {"status": "running"})

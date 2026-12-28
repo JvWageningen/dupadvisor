@@ -79,9 +79,17 @@ class ClassifierTests(unittest.TestCase):
         cand = _classify_unique(FileEntry(str(root / "Windows/pagefile.sys"), 1, 0, ".sys"))
         self.assertEqual(cand.risk, "forbidden")
 
-    def test_keeper_prefers_visible_shortest(self):
-        entries = walk_files([str(make_tree({".hidden": b"1", "a": b"1"}))])
-        self.assertEqual(choose_keeper(entries).path.endswith("/a"), True)
+    def test_keeper_prefers_most_recent(self):
+        from dupadvisor.scanner import FileEntry
+
+        older = FileEntry("/x/old.bin", 1, 100, ".bin")
+        newer = FileEntry("/x/new.bin", 1, 200, ".bin")
+        hidden_newer = FileEntry("/x/.newer", 1, 300, ".bin")
+        self.assertIs(choose_keeper([older, newer]), newer)
+        self.assertIs(choose_keeper([older, hidden_newer]), hidden_newer)
+        # Tie on mtime: visible beats hidden, then shortest path.
+        tied = [FileEntry("/x/.h", 1, 5, ""), FileEntry("/x/v", 1, 5, "")]
+        self.assertEqual(choose_keeper(tied).path, "/x/v")
 
 
 class CommandTests(unittest.TestCase):
@@ -110,7 +118,7 @@ class LLMTests(unittest.TestCase):
             )
             return {"choices": [{"message": {"content": content}}]}
 
-        advice, error = ask_llm(cands, model="fake", transport=fake)
+        advice, error = ask_llm(cands, model="fake", transport=fake, only_ambiguous=False)
         self.assertIsNone(error)
         self.assertEqual(len(advice), len(cands))
         self.assertNotIn("/etc/passwd", {a.path for a in advice})
@@ -120,9 +128,125 @@ class LLMTests(unittest.TestCase):
         def boom(*args):
             raise OSError("no server")
 
-        advice, error = ask_llm(self._candidates(), model="fake", transport=boom)
+        advice, error = ask_llm(
+            self._candidates(), model="fake", transport=boom, only_ambiguous=False
+        )
         self.assertIn("unavailable", error)
         self.assertTrue(all(a.source == "algorithmic" for a in advice))
+
+    def _mixed(self):
+        from dupadvisor.classify import Candidate
+
+        return [
+            Candidate(
+                path="/x/dup.bin",
+                size=10,
+                ext=".bin",
+                age_days=1.0,
+                kind="duplicate",
+                risk="low",
+                reason="dup",
+                reclaimable=10,
+                sha256="ab" * 32,
+                keeper="/x/orig.bin",
+            ),
+            Candidate(
+                path="/x/old.mp4",
+                size=10,
+                ext=".mp4",
+                age_days=400.0,
+                kind="unique",
+                risk="medium",
+                reason="old media",
+            ),
+        ]
+
+    def test_only_ambiguous_skips_low_risk(self):
+        seen = []
+
+        def fake(payload, base, key, timeout):
+            seen.append(json.loads(payload["messages"][1]["content"]))
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                [
+                                    {
+                                        "path": "/x/old.mp4",
+                                        "action": "keep",
+                                        "reason": "ok",
+                                        "confidence": 0.5,
+                                    }
+                                ]
+                            )
+                        }
+                    }
+                ]
+            }
+
+        advice, error = ask_llm(self._mixed(), model="fake", transport=fake, base_url="http://x")
+        self.assertIsNone(error)
+        self.assertEqual(
+            seen,
+            [
+                [
+                    {
+                        "path": "/x/old.mp4",
+                        "size_bytes": 10,
+                        "ext": ".mp4",
+                        "age_days": 400.0,
+                        "kind": "unique",
+                        "risk": "medium",
+                        "keeper": None,
+                        "algorithmic_reason": "old media",
+                    }
+                ]
+            ],
+        )
+        self.assertEqual({a.path: a.source for a in advice}["/x/dup.bin"], "algorithmic")
+
+    def test_failed_batch_keeps_other_batches_and_reports_progress(self):
+        calls = {"n": 0}
+
+        def flaky(payload, base, key, timeout):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise OSError("boom")
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                [
+                                    {
+                                        "path": p["path"],
+                                        "action": "keep",
+                                        "reason": "ok",
+                                        "confidence": 0.5,
+                                    }
+                                    for p in json.loads(payload["messages"][1]["content"])
+                                ]
+                            )
+                        }
+                    }
+                ]
+            }
+
+        progress = []
+        advice, error = ask_llm(
+            self._mixed(),
+            model="fake",
+            base_url="http://x",
+            transport=flaky,
+            batch_size=1,
+            workers=2,
+            only_ambiguous=False,
+            on_progress=lambda d, t: progress.append((d, t)),
+        )
+        self.assertEqual(progress[-1], (2, 2))
+        self.assertIn("1/2", error)
+        self.assertEqual({a.path for a in advice}, {"/x/dup.bin", "/x/old.mp4"})
 
     def test_algorithmic_advice_keeps_high_risk(self):
         advice = algorithmic_advice(self._candidates())

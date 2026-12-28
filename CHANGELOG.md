@@ -1,5 +1,22 @@
 # Changelog
 
+## 2026-12-28 — faster advice (parallel batches, ambiguous-only) + keep newest duplicate
+
+- `ask_llm` runs batches concurrently (`workers=4`) with per-batch
+  fallback: one failed batch no longer discards all LLM results.
+- By default the LLM only sees ambiguous (non-low) candidates — duplicate
+  extras are hash-proven identical and low-risk uniques regenerable, so
+  algorithmic advice is already certain. UI toggle to ask about all.
+- `reasoning_effort: low` + raised `max_tokens` cap: Glimmer previously
+  burned the token budget on reasoning and returned empty content.
+- Progress: `status.advice_progress` (done/total batches) polled by the
+  UI; progress bar + text while advising.
+- Duplicate keeper is now the **most recent** copy (mtime), ties broken
+  visible-over-hidden then shortest path; UI marks "keep (most recent)"
+  in duplicate groups and "Keep (most recent)" on advice items.
+- Verified live: 3 old `.docx` → `source: llm` in ~6 s; low-risk
+  duplicates → `source: algorithmic` with keeper shown.
+
 ## 2026-12-28 — auto-detect local models (default: Muse Glimmer)
 
 - `llm.discover_models` parses `/v1/models` (load state + context) with

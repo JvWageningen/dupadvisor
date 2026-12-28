@@ -15,13 +15,18 @@ only: the LLM never deletes anything.**
    `kind` (`duplicate` extra copy / `unique` only copy) and a `risk`:
    `low` (temp, cache, `.pyc`, duplicate extra), `medium` (old /
    re-downloadable), `high` (only-copy document/code/photo), `forbidden`
-   (system paths — never candidates). A deterministic keeper is chosen per
-   duplicate group.
+   (system paths — never candidates). Per duplicate group the most recent
+   copy is kept (ties: visible over hidden, then shortest path); the UI
+   marks it "keep (most recent)".
 3. **LLM advice** (`llm.py`) — OpenAI-compatible `/v1/chat/completions`
    (llama-swap, LM Studio, Ollama, …). Metadata only, never file contents.
    Responses are validated against the scan; unknown paths dropped,
    keepers protected, high-risk unique deletes downgraded to `review`.
-   Unreachable LLM → algorithmic advice, flagged in the UI.
+   Unreachable LLM → algorithmic advice, flagged in the UI. Batches run
+   in parallel (a failed batch falls back individually), and by default
+   only ambiguous (non-low-risk) candidates are sent — duplicates and
+   low-risk files already have certain algorithmic advice. Progress is
+   reported per batch via `/api/status` and shown as a bar in the UI.
    **Model auto-detection:** the UI and `ask_llm` probe local endpoints
    (`/v1/models`, Ollama `/api/tags`) in parallel — env override first,
    then every non-loopback interface IP on `:9090` (llama-swap often binds

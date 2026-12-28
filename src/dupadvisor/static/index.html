@@ -45,7 +45,9 @@ textarea{width:100%;min-height:60px}
   <label>Base URL (manual): <input id="baseUrl" size="40"></label>
   <label>Model (manual): <input id="model" size="30"></label>
 </div>
+<label><input type="checkbox" id="onlyAmbiguous" checked> LLM only on ambiguous (medium-risk) files</label>
 <button id="adviseBtn">Get advice</button>
+<div id="adviceProgressWrap" style="display:none"><progress id="adviceProgress" max="100" value="0" style="width:300px"></progress> <span id="adviceProgressText"></span></div>
 <span id="adviceStatus"></span><p id="adviceError"></p>
 <div id="advice"></div>
 </section>
@@ -77,15 +79,19 @@ async function loadModels(){
 $('refreshModels').onclick=loadModels;
 async function poll(){
   try{const s=await j('/api/status');$('status').textContent=`scan: ${s.status.scan} · advice: ${s.status.advice} · ${fmt(s.files)} files`;
+    const p=s.status.advice_progress||{done:0,total:0};
+    $('adviceProgressWrap').style.display=s.status.advice==='running'?'block':'none';
+    if(p.total){$('adviceProgress').value=100*p.done/p.total;
+      $('adviceProgressText').textContent=`Advice: batch ${p.done}/${p.total} (${Math.round(100*p.done/p.total)}%)`;}
     if(s.status.scan==='done')renderResults();
     if(s.status.advice==='done')renderResults();
-    if(s.status.scan==='running'||s.status.advice==='running')setTimeout(poll,1000);
+    if(s.status.scan==='running'||s.status.advice==='running')setTimeout(poll,500);
   }catch(e){setTimeout(poll,2000)}
 }
 $('scanBtn').onclick=async()=>{try{await j('/api/scan',{method:'POST',headers:{'Content-Type':'application/json'},
   body:JSON.stringify({roots:$('roots').value.split('\n').map(s=>s.trim()).filter(Boolean),min_age_days:+$('minAge').value})});poll();}catch(e){alert(e.error||e)}};
 $('adviseBtn').onclick=async()=>{try{await j('/api/advise',{method:'POST',headers:{'Content-Type':'application/json'},
-  body:JSON.stringify({use_llm:$('useLlm').checked,base_url:$('baseUrl').value||$('detectedBase').textContent.replace(/^Detected at /,'').split(' ')[0]||undefined,model:$('model').value||$('modelSelect').value||undefined})});poll();}catch(e){alert(e.error||e)}};
+  body:JSON.stringify({use_llm:$('useLlm').checked,only_ambiguous:$('onlyAmbiguous').checked,base_url:$('baseUrl').value||$('detectedBase').textContent.replace(/^Detected at /,'').split(' ')[0]||undefined,model:$('model').value||$('modelSelect').value||undefined})});poll();}catch(e){alert(e.error||e)}};
 async function search(){const d=await j('/api/files?q='+encodeURIComponent($('q').value)+'&limit=200');
   $('fileCount').textContent=`${fmt(d.total)} matches`;
   $('files').innerHTML=d.files.map(f=>`<tr><td>${f.path.replace(/</g,'&lt;')}</td><td>${fmt(f.size)}</td><td>${f.ext}</td></tr>`).join('');}
@@ -97,8 +103,9 @@ async function renderResults(){
   const pct=d.total_bytes?100*d.duplicate_reclaimable/d.total_bytes:0;
   $('healthfill').style.width=Math.min(100,pct)+'%';
   $('healthText').textContent=pct>10?'Health: heavy duplication — duplicates alone reclaim '+pct.toFixed(1)+'% of scanned bytes.':pct>1?'Health: moderate duplication ('+pct.toFixed(1)+'%).':'Health: little duplication ('+pct.toFixed(1)+'%).';
-  $('dups').innerHTML=d.duplicate_groups.map(g=>`<p><b>${g.files.length}×</b> ${fmt(g.size)} bytes, reclaimable ${fmt(g.reclaimable)} — SHA-256 ${g.sha256.slice(0,12)}…</p>`+
-    g.files.map(f=>`<div><code>${f.path.replace(/</g,'&lt;')}</code></div>`).join('')).join('')||'No duplicates.';
+  $('dups').innerHTML=d.duplicate_groups.map(g=>{const keep=g.files.reduce((m,f)=>f.mtime_ns>m.mtime_ns?f:m,g.files[0]);
+    return `<p><b>${g.files.length}×</b> ${fmt(g.size)} bytes, reclaimable ${fmt(g.reclaimable)} — SHA-256 ${g.sha256.slice(0,12)}…</p>`+
+    g.files.map(f=>`<div><code>${f.path.replace(/</g,'&lt;')}</code>${f.path===keep.path?' — <b>keep (most recent)</b>':''}</div>`).join('');}).join('')||'No duplicates.';
   $('adviceError').textContent=d.advice_error||'';
   renderAdvice(d.advice);
 }
@@ -129,7 +136,7 @@ function renderAdvice(advice){
       html+=`<h3><span class="badge ${risk}">${risk}</span> ${kind} (${items.length})</h3>`;
       for(const a of items){
         html+=`<div><b>${a.action}</b> <span class="badge ${a.risk}">${a.risk}</span> ${fmt(a.size)} bytes · ${a.source} · confidence ${a.confidence}<br>
-        <code>${a.path.replace(/</g,'&lt;')}</code><br><em>${(a.reason||'').replace(/</g,'&lt;')}</em><br>
+        <code>${a.path.replace(/</g,'&lt;')}</code><br>${a.keeper?`Keep (most recent): <code>${a.keeper.replace(/</g,'&lt;')}</code><br>`:''}<em>${(a.reason||'').replace(/</g,'&lt;')}</em><br>
         ${a.action==='delete'?(oneClick(a)?`<button onclick="delOne(${JSON.stringify(a)})">Delete</button>`:`<button onclick="delOne(${JSON.stringify(a)})">Delete (confirm)…</button>`):''}
         <button onclick="showCmd(${JSON.stringify(a)})">Show delete command</button></div><hr>`;
       }

@@ -114,10 +114,10 @@ class Candidate:
 
 
 def choose_keeper(files: list[FileEntry]) -> FileEntry:
-    """Deterministic keeper: visible over hidden, shortest path, oldest mtime."""
+    """Keep the most recent copy; ties: visible over hidden, then shortest path."""
     return sorted(
         files,
-        key=lambda f: (Path(f.path).name.startswith("."), len(f.path), f.mtime_ns),
+        key=lambda f: (-f.mtime_ns, Path(f.path).name.startswith("."), len(f.path)),
     )[0]
 
 
@@ -243,7 +243,8 @@ def build_candidates(
                     age_days=entry.age_days,
                     kind="duplicate",
                     risk="low",
-                    reason=f"Exact duplicate of {keeper.path} (SHA-256 {group.sha256[:12]}…).",
+                    reason=f"Exact duplicate; most recent kept: {keeper.path} "
+                    f"(SHA-256 {group.sha256[:12]}…).",
                     reclaimable=group.size,
                     sha256=group.sha256,
                     keeper=keeper.path,

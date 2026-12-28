@@ -14,7 +14,7 @@ import os
 import socket
 import urllib.error
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
 
 from dupadvisor.classify import Candidate
@@ -274,9 +274,20 @@ def ask_llm(
     api_key: str | None = None,
     timeout: float = 120.0,
     batch_size: int = 25,
+    workers: int = 4,
+    only_ambiguous: bool = True,
+    on_progress=None,
     transport=None,
 ) -> tuple[list[Advice], str | None]:
-    """Return (advice, error). On any failure, returns algorithmic advice + error."""
+    """Return (advice, error).
+
+    Only ambiguous candidates (non-low risk) go to the LLM by default:
+    duplicate extras are hash-proven identical and low-risk uniques are
+    regenerable, so algorithmic advice is already certain for them.
+    Batches run concurrently; a failed batch falls back to algorithmic
+    advice for its items instead of discarding all LLM results.
+    ``on_progress(done_batches, total_batches)`` fires as batches finish.
+    """
     api_key = api_key if api_key is not None else os.environ.get("DUPADVISOR_LLM_API_KEY", "")
     if not base_url:
         base_url = os.environ.get("DUPADVISOR_LLM_BASE_URL", "")
@@ -291,47 +302,60 @@ def ask_llm(
         return algorithmic_advice(candidates), "No local LLM model detected."
     transport = transport or _default_transport
     by_path = {c.path: c for c in candidates}
+    targets = [c for c in candidates if not only_ambiguous or c.risk != "low"]
+    if not targets:
+        return algorithmic_advice(candidates), None
+    batches = [targets[i : i + batch_size] for i in range(0, len(targets), batch_size)]
+
+    def ask_batch(batch: list[Candidate]) -> list[Advice]:
+        payload = {
+            "model": model,
+            "temperature": 0,
+            # Advice is short JSON; heavy reasoning only burns time/tokens.
+            "reasoning_effort": "low",
+            "max_tokens": min(16384, 512 + 256 * len(batch)),
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": json.dumps(
+                        [
+                            {
+                                "path": c.path,
+                                "size_bytes": c.size,
+                                "ext": c.ext,
+                                "age_days": round(c.age_days, 1),
+                                "kind": c.kind,
+                                "risk": c.risk,
+                                "keeper": c.keeper,
+                                "algorithmic_reason": c.reason,
+                            }
+                            for c in batch
+                        ]
+                    ),
+                },
+            ],
+        }
+        resp = transport(payload, base_url, api_key, timeout)
+        return _validate(json.loads(resp["choices"][0]["message"]["content"]), batch, by_path)
+
     collected: list[Advice] = []
-    try:
-        for start in range(0, len(candidates), batch_size):
-            batch = candidates[start : start + batch_size]
-            user = json.dumps(
-                [
-                    {
-                        "path": c.path,
-                        "size_bytes": c.size,
-                        "ext": c.ext,
-                        "age_days": round(c.age_days, 1),
-                        "kind": c.kind,
-                        "risk": c.risk,
-                        "keeper": c.keeper,
-                        "algorithmic_reason": c.reason,
-                    }
-                    for c in batch
-                ]
-            )
-            payload = {
-                "model": model,
-                "temperature": 0,
-                "messages": [
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content": user},
-                ],
-            }
-            resp = transport(payload, base_url, api_key, timeout)
-            content = resp["choices"][0]["message"]["content"]
-            collected.extend(_validate(json.loads(content), batch, by_path))
-    except (
-        urllib.error.URLError,
-        KeyError,
-        IndexError,
-        json.JSONDecodeError,
-        ValueError,
-        TimeoutError,
-        OSError,
-    ) as exc:
-        return algorithmic_advice(candidates), f"LLM unavailable, using algorithmic advice: {exc}"
-    # Anything the model skipped keeps algorithmic advice rather than vanishing.
+    failed = 0
+    done = 0
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        futures = {pool.submit(ask_batch, batch): batch for batch in batches}
+        for future in as_completed(futures):
+            done += 1
+            try:
+                collected.extend(future.result())
+            except Exception:  # this batch only; others keep their LLM advice
+                failed += 1
+            if on_progress:
+                on_progress(done, len(batches))
+    if failed == len(batches):
+        return algorithmic_advice(candidates), "LLM unavailable, using algorithmic advice."
+    # Anything the model skipped (or a failed batch) keeps algorithmic advice.
     advised = {a.path for a in collected}
     collected.extend(a for a in algorithmic_advice(candidates) if a.path not in advised)
-    return collected, None
+    error = f"{failed}/{len(batches)} LLM batch(es) failed; algorithmic fallback for those."
+    return collected, error if failed else None
