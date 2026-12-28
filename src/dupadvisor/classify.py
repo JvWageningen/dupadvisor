@@ -9,6 +9,7 @@ Risk:   ``low`` = readily deletable / regenerable, ``medium`` = probably safe
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -312,6 +313,80 @@ def _classify_unique(entry: FileEntry) -> Candidate:
     )
 
 
+SUPERSEDED_EXTS = {
+    ".appimage",
+    ".exe",
+    ".msi",
+    ".dmg",
+    ".pkg",
+    ".iso",
+    ".img",
+    ".apk",
+    ".zip",
+    ".tar",
+    ".gz",
+    ".7z",
+    ".rar",
+    ".whl",
+    ".deb",
+    ".rpm",
+    ".run",
+}
+_VERSION_RE = re.compile(r"^(.+?)[-_.]v?(\d+(?:\.\d+)+)(.*)$", re.IGNORECASE)
+
+
+def _version_key(name: str) -> tuple[str, tuple[int, ...]] | None:
+    """(version-stripped key, version tuple) for names like Foo-1.2.3-bar.zip."""
+    match = _VERSION_RE.match(name)
+    if not match:
+        return None
+    key = (match.group(1) + match.group(3)).lower()
+    return key, tuple(int(part) for part in match.group(2).split("."))
+
+
+def find_superseded(entries: list[FileEntry]) -> dict[str, str]:
+    """Map older versioned installers/archives to the newest version found.
+
+    Only installer/archive extensions; same key = same product with the
+    version token removed, so ``Foo-1.2.zip`` and ``Foo-2.0.zip`` group
+    together. Ties on version go to the most recent file.
+    """
+    groups: dict[str, list[FileEntry]] = {}
+    for entry in entries:
+        if entry.ext not in SUPERSEDED_EXTS:
+            continue
+        parsed = _version_key(Path(entry.path).name)
+        if parsed is None:
+            continue
+        groups.setdefault(parsed[0], []).append(entry)
+    superseded: dict[str, str] = {}
+    for members in groups.values():
+        versions = {_version_key(Path(m.path).name)[1] for m in members}
+        if len(versions) < 2:
+            continue
+        newest = max(members, key=lambda m: (_version_key(Path(m.path).name)[1], m.mtime_ns))
+        newest_version = _version_key(Path(newest.path).name)[1]
+        for member in members:
+            if _version_key(Path(member.path).name)[1] < newest_version:
+                superseded[member.path] = newest.path
+    return superseded
+
+
+def find_extracted_installers(entries: list[FileEntry]) -> set[str]:
+    """AppImages whose parent directory holds an extracted squashfs-root/ tree."""
+    extracted_roots = set()
+    for entry in entries:
+        parts = Path(entry.path).parts
+        if "squashfs-root" in parts[:-1]:
+            idx = parts.index("squashfs-root")
+            extracted_roots.add(str(Path(*parts[:idx])))
+    return {
+        e.path
+        for e in entries
+        if e.ext == ".appimage" and str(Path(e.path).parent) in extracted_roots
+    }
+
+
 def build_candidates(
     entries: list[FileEntry],
     groups: list[DuplicateGroup],
@@ -353,10 +428,34 @@ def build_candidates(
                 )
             )
     hashed_paths = {e.path for g in groups for e in g.files}
+    superseded = find_superseded(entries)
+    extracted = find_extracted_installers(entries)
     for entry in entries:
         if entry.path in hashed_paths:
             continue
-        cand = _classify_unique(entry)
+        if entry.path in superseded:
+            cand = Candidate(
+                entry.path,
+                entry.size,
+                entry.ext,
+                entry.age_days,
+                "unique",
+                "medium",
+                f"Superseded by newer version: {superseded[entry.path]}",
+            )
+        elif entry.path in extracted:
+            cand = Candidate(
+                entry.path,
+                entry.size,
+                entry.ext,
+                entry.age_days,
+                "unique",
+                "medium",
+                "Extracted copy exists (squashfs-root/ next to it); "
+                "installer only needed to re-extract.",
+            )
+        else:
+            cand = _classify_unique(entry)
         # High/forbidden uniques are not deletion candidates; the rules keep them.
         if cand.risk in ("high", "forbidden") or entry.age_days < min_age_days:
             continue

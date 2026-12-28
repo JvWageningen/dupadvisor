@@ -1,5 +1,17 @@
 # Changelog
 
+## 2026-12-28 — flag superseded versions and extracted installers
+
+- `find_superseded`: installer/archive files with a dotted version whose
+  newer version exists anywhere in the scan are flagged medium with the
+  newer path in the reason (e.g. Pi-Desktop 0.2.3 → 0.2.4).
+- `find_extracted_installers`: an `.AppImage` next to a `squashfs-root/`
+  tree is flagged medium — the extracted copy makes the installer
+  redundant unless re-extraction is needed.
+- Both are medium/confirm-gated candidates, never auto-deleted.
+  Verified on real Documents/Downloads: exactly the two Pi-Desktop
+  AppImages flagged, 34 tests pass.
+
 ## 2026-12-28 — classify AppImages, extracted installers, caches, build output
 
 - `.appimage` added to low-risk re-downloadable installers (was invisible

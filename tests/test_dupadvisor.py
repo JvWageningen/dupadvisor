@@ -4,7 +4,14 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from dupadvisor.classify import _classify_unique, agent_summary, build_candidates, choose_keeper
+from dupadvisor.classify import (
+    _classify_unique,
+    agent_summary,
+    build_candidates,
+    choose_keeper,
+    find_extracted_installers,
+    find_superseded,
+)
 from dupadvisor.commands import delete_commands
 from dupadvisor.integrity import annotate_integrity, check_media
 from dupadvisor.llm import algorithmic_advice, ask_llm, choose_default, discover_models
@@ -193,6 +200,27 @@ class GeneratedAndInstallerTests(unittest.TestCase):
     def test_backup_and_hash_leftovers_are_temp(self):
         self.assertEqual(_classify_unique(_entry("/home/u/notes.txt~")).risk, "low")
         self.assertEqual(_classify_unique(_entry("/home/u/notes.docx#")).risk, "low")
+
+
+class SupersededAndExtractedTests(unittest.TestCase):
+    def test_superseded_flags_only_older_versions(self):
+        old = _entry("/home/u/a/Pi-Desktop-0.2.3-alpha.AppImage", age_days=20)
+        new = _entry("/home/u/b/Pi-Desktop-0.2.4-alpha.AppImage", age_days=10)
+        result = find_superseded([old, new])
+        self.assertEqual(result, {old.path: new.path})
+        self.assertEqual(find_superseded([new]), {})
+        self.assertEqual(find_superseded([old, _entry("/home/u/a/Foo-1.0.zip")]), {})
+
+    def test_superseded_requires_installer_extension(self):
+        old = _entry("/home/u/a/blinker-1.9.0.dist-info/RECORD", age_days=20)
+        new = _entry("/home/u/a/blinker-2.0.0.dist-info/RECORD", age_days=10)
+        self.assertEqual(find_superseded([old, new]), {})
+
+    def test_extracted_installer_flagged(self):
+        app = _entry("/home/u/work/Foo-1.2.3.AppImage", age_days=10)
+        tree = _entry("/home/u/work/squashfs-root/foo", age_days=10)
+        self.assertEqual(find_extracted_installers([app, tree]), {app.path})
+        self.assertEqual(find_extracted_installers([app]), set())
 
 
 class CommandTests(unittest.TestCase):
