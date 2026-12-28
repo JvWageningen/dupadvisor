@@ -1,5 +1,16 @@
 # Changelog
 
+## 2026-12-28 — Tree View showed nothing: stale server process
+
+- Root cause: the supervised `dupadvisor` server process predated the
+  WizTree batch, so the new `index.html` (read from disk per request)
+  called `/api/tree` and `/api/extensions`, which the old process did
+  not implement (404), and `loadTree` swallowed the error silently.
+- Fix: restart the server. Verified in headless Chrome (CDP): folder
+  table 4,865 rows, extension table 176 rows, treemap populated.
+- Hardening: `loadTree` now surfaces load failures in the folder
+  table / treemap instead of leaving an empty view.
+
 ## 2026-12-28 — WizTree-style UI, template safeguard, min-size, bundles
 
 - **Template/session safeguard**: duplicate groups spanning distinct

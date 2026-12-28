@@ -306,7 +306,13 @@ async function loadTree(){
     treeRoots=d.roots||[];
     renderFolderTable(treeRoots);
     renderTreemap(treeRoots);
-  }catch(e){/* tree not available yet; next poll retries when phase changes */}
+  }catch(e){
+    /* A 404 here means the server predates /api/tree (stale process):
+       say so instead of showing an empty view. */
+    const msg=e&&e.error?e.error:(e&&e.message?e.message:'unknown error');
+    $('folderTable').innerHTML=`<tr><td colspan="7" class="muted">Tree failed to load (${esc(msg)}). If you updated dupadvisor, restart the server.</td></tr>`;
+    $('treemap').innerHTML=`<p class="muted" style="padding:1rem">Tree failed to load (${esc(msg)}).</p>`;
+  }
 }
 async function loadExtensions(){
   try{
