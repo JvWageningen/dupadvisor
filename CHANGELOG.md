@@ -1,5 +1,16 @@
 # Changelog
 
+## 2026-12-28 — classify AppImages, extracted installers, caches, build output
+
+- `.appimage` added to low-risk re-downloadable installers (was invisible
+  as high-risk). Unique 142 MB Pi-Desktop AppImages now surface as medium.
+- Generated-directory rules (parent dirs only): `squashfs-root/` and
+  `cache/` → low (regenerable); `dist/`/`build/`/`.next/` → medium.
+- `~` and `#` name suffixes treated as temp leftovers (e.g. `notes.docx#`).
+- Verified on real `~/Documents` + `~/Downloads`: unique candidates
+  492.7 MB → 1,125.0 MB (6,092 new low-risk), duplicates unchanged
+  (1,263.7 MB). 31 tests pass.
+
 ## 2026-12-28 — media integrity checks, MB sizes, agent-folder trimming
 
 - `integrity.py`: structural checks for JPEG/PNG/GIF/WebP/BMP/MP4/MOV/

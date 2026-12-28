@@ -83,12 +83,16 @@ LOW_UNIQUE_EXTS = {
     ".webm",
     ".iso",
     ".img",
+    ".appimage",
     ".msi",
     ".exe",
     ".dmg",
     ".pkg",
     ".apk",
 }
+# Directory names whose contents are regenerated from source/installer.
+GENERATED_DIRS_LOW = {"squashfs-root", "cache"}
+GENERATED_DIRS_MEDIUM = {"dist", "build", ".next"}
 SYSTEM_NAMES = {".gitignore", ".env", "id_rsa", "id_ed25519", "authorized_keys"}
 RECENT_DAYS = 30
 OLD_DAYS = 180
@@ -199,6 +203,7 @@ def _classify_unique(entry: FileEntry) -> Candidate:
             return agent_cand
     name = Path(entry.path).name.lower()
     parts = {p.lower() for p in Path(entry.path).parts}
+    dir_parts = {p.lower() for p in Path(entry.path).parent.parts}
     if name in FORBIDDEN_NAMES or parts & FORBIDDEN_PARTS or is_system_path(entry.path):
         return Candidate(
             entry.path,
@@ -213,7 +218,7 @@ def _classify_unique(entry: FileEntry) -> Candidate:
         return Candidate(
             entry.path, 0, entry.ext, entry.age_days, "unique", "low", "Empty file; holds no data."
         )
-    if name in TEMP_NAMES or entry.ext in TEMP_SUFFIXES:
+    if name in TEMP_NAMES or entry.ext in TEMP_SUFFIXES or name.endswith(("~", "#")):
         return Candidate(
             entry.path,
             entry.size,
@@ -232,6 +237,26 @@ def _classify_unique(entry: FileEntry) -> Candidate:
             "unique",
             "low",
             "Regenerated automatically from source code.",
+        )
+    if dir_parts & GENERATED_DIRS_LOW:
+        return Candidate(
+            entry.path,
+            entry.size,
+            entry.ext,
+            entry.age_days,
+            "unique",
+            "low",
+            "Extracted installer or cache content; regenerable.",
+        )
+    if dir_parts & GENERATED_DIRS_MEDIUM:
+        return Candidate(
+            entry.path,
+            entry.size,
+            entry.ext,
+            entry.age_days,
+            "unique",
+            "medium",
+            "Build output; regenerable from source, but may be the only artifact.",
         )
     config_suffixes = (".ini", ".cfg", ".conf", ".toml", ".yaml", ".yml", ".json")
     if name in SYSTEM_NAMES or name.endswith(config_suffixes):

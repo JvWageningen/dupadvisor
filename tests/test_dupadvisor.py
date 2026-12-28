@@ -96,7 +96,9 @@ class ClassifierTests(unittest.TestCase):
 def _entry(path: str, size: int = 10, age_days: float = 10.0) -> FileEntry:
     import time
 
-    return FileEntry(path, size, int(time.time_ns() - age_days * 86400e9), Path(path).suffix)
+    return FileEntry(
+        path, size, int(time.time_ns() - age_days * 86400e9), Path(path).suffix.lower()
+    )
 
 
 class IntegrityTests(unittest.TestCase):
@@ -169,6 +171,28 @@ class AgentTests(unittest.TestCase):
         summary = agent_summary(cands)
         self.assertEqual(summary["candidates"], 1)
         self.assertEqual(summary["by_risk"], {"low": 1})
+
+
+class GeneratedAndInstallerTests(unittest.TestCase):
+    def test_appimage_medium_when_recent_low_when_old(self):
+        recent = _classify_unique(
+            _entry("/home/u/Downloads/Pi-Desktop-0.2.3.AppImage", age_days=15)
+        )
+        self.assertEqual(recent.risk, "medium")
+        old = _classify_unique(_entry("/home/u/Downloads/Pi-Desktop-0.2.3.AppImage", age_days=90))
+        self.assertEqual(old.risk, "low")
+
+    def test_generated_dirs_low_and_medium(self):
+        cache = _classify_unique(_entry("/home/u/work/cache/dl/pkg.bin"))
+        self.assertEqual(cache.risk, "low")
+        extracted = _classify_unique(_entry("/home/u/work/extract/squashfs-root/pi-desktop"))
+        self.assertEqual(extracted.risk, "low")
+        dist = _classify_unique(_entry("/home/u/proj/dist/bundle.js"))
+        self.assertEqual(dist.risk, "medium")
+
+    def test_backup_and_hash_leftovers_are_temp(self):
+        self.assertEqual(_classify_unique(_entry("/home/u/notes.txt~")).risk, "low")
+        self.assertEqual(_classify_unique(_entry("/home/u/notes.docx#")).risk, "low")
 
 
 class CommandTests(unittest.TestCase):
