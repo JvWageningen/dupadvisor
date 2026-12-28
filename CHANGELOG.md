@@ -1,5 +1,21 @@
 # Changelog
 
+## 2026-12-28 — media integrity checks, MB sizes, agent-folder trimming
+
+- `integrity.py`: structural checks for JPEG/PNG/GIF/WebP/BMP/MP4/MOV/
+  WebM/MKV, run once per duplicate group (copies are byte-identical, so
+  one representative speaks for all). Corrupt groups are flagged
+  "⚠ CORRUPT in all copies" in groups, advice, and candidate reasons.
+- UI sizes now show in MB (`mb()`); counts still use plain formatting.
+- Agent folders (`~/.codex`, `~/.claude`): cache/`.tmp`/staging files →
+  low, SQLite journals/locks and old (90+ day) session transcripts →
+  medium, edit history → medium; config/credentials fall through to
+  generic high-risk rules. `agent_summary` in `/api/results` shows a
+  single trim figure for agent folders in the UI summary.
+- Verified live: good JPEG group `ok`, truncated group `corrupt`;
+  seeded `.codex`/`.claude` junk classified as expected, `auth.json`
+  excluded. 28 tests pass.
+
 ## 2026-12-28 — faster advice (parallel batches, ambiguous-only) + keep newest duplicate
 
 - `ask_llm` runs batches concurrently (`workers=4`) with per-batch

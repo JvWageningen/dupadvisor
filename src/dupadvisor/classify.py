@@ -108,6 +108,7 @@ class Candidate:
     reclaimable: int = 0
     sha256: str | None = None
     keeper: str | None = None
+    integrity: str = "unknown"
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -125,7 +126,77 @@ FORBIDDEN_NAMES = {"pagefile.sys", "hiberfil.sys", "swapfile.sys"}
 FORBIDDEN_PARTS = {"windows", "program files", "$recycle.bin", "system volume information"}
 
 
+AGENT_ROOTS = {".codex", ".claude"}
+AGENT_JUNK_DIRS = {
+    "cache",
+    ".tmp",
+    "tmp",
+    "paste-cache",
+    "shell-snapshots",
+    "session-env",
+}
+TRANSCRIPT_OLD_DAYS = 90
+
+
+def _agent_parts(path: str) -> list[str] | None:
+    """Lowercased path parts below an agent root, or None if not agent data."""
+    parts = [p for p in Path(path).parts]
+    for i, part in enumerate(parts):
+        if part in AGENT_ROOTS:
+            return [p.lower() for p in parts[i + 1 :]]
+    return None
+
+
+def _classify_agent(entry: FileEntry, rel: list[str]) -> Candidate | None:
+    """Classify regenerable agent-folder junk; None falls through to generic rules.
+
+    Config/credentials (auth.json, settings, *.toml) deliberately fall
+    through so the generic rules keep them high-risk.
+    """
+    name = rel[-1] if rel else ""
+    dirs = rel[:-1]
+    base = {
+        "path": entry.path,
+        "size": entry.size,
+        "ext": entry.ext,
+        "age_days": entry.age_days,
+        "kind": "unique",
+    }
+    if any(d in AGENT_JUNK_DIRS for d in dirs) or (
+        dirs and dirs[-1] in {"cache", ".remote-plugin-install-staging"}
+    ):
+        return Candidate(**base, risk="low", reason="Agent cache/temp — regenerable.")
+    if "file-history" in dirs:
+        return Candidate(
+            **base, risk="medium", reason="Agent edit history — usually safe to trim old entries."
+        )
+    if name.endswith((".bak", ".tmp")):
+        return Candidate(**base, risk="low", reason="Agent backup/temp file.")
+    if name.endswith(("-wal", "-shm", "-journal")) or name.endswith(".lock"):
+        return Candidate(
+            **base,
+            risk="medium",
+            reason="SQLite journal / lock — only safe when the agent app is closed.",
+        )
+    if name.startswith("logs_") or name.endswith(".log") or name.endswith((".sqlite", ".db")):
+        return Candidate(
+            **base, risk="medium", reason="Agent log/database — trim only when app is closed."
+        )
+    if name.endswith(".jsonl") and "projects" in dirs and entry.age_days >= TRANSCRIPT_OLD_DAYS:
+        return Candidate(
+            **base,
+            risk="medium",
+            reason="Old agent session transcript — trim when no longer needed.",
+        )
+    return None
+
+
 def _classify_unique(entry: FileEntry) -> Candidate:
+    agent_rel = _agent_parts(entry.path)
+    if agent_rel is not None:
+        agent_cand = _classify_agent(entry, agent_rel)
+        if agent_cand is not None:
+            return agent_cand
     name = Path(entry.path).name.lower()
     parts = {p.lower() for p in Path(entry.path).parts}
     if name in FORBIDDEN_NAMES or parts & FORBIDDEN_PARTS or is_system_path(entry.path):
@@ -244,10 +315,16 @@ def build_candidates(
                     kind="duplicate",
                     risk="low",
                     reason=f"Exact duplicate; most recent kept: {keeper.path} "
-                    f"(SHA-256 {group.sha256[:12]}…).",
+                    f"(SHA-256 {group.sha256[:12]}…)"
+                    + (
+                        " — ⚠ CORRUPT in all copies (byte-identical)."
+                        if group.integrity == "corrupt"
+                        else ""
+                    ),
                     reclaimable=group.size,
                     sha256=group.sha256,
                     keeper=keeper.path,
+                    integrity=group.integrity,
                 )
             )
     hashed_paths = {e.path for g in groups for e in g.files}
@@ -260,6 +337,26 @@ def build_candidates(
             continue
         candidates.append(cand)
     return sort_candidates(candidates)
+
+
+def agent_summary(candidates: list[Candidate]) -> dict:
+    """Counts/bytes of candidates under agent roots, split by risk.
+
+    Gives the UI a single "trim the agent folders" figure instead of
+    burying cache/temp/log junk among ordinary duplicates.
+    """
+    counts: dict[str, int] = {}
+    reclaimable: dict[str, int] = {}
+    for cand in candidates:
+        if _agent_parts(cand.path) is None:
+            continue
+        counts[cand.risk] = counts.get(cand.risk, 0) + 1
+        reclaimable[cand.risk] = reclaimable.get(cand.risk, 0) + cand.size
+    return {
+        "candidates": sum(counts.values()),
+        "by_risk": counts,
+        "reclaimable_by_risk": reclaimable,
+    }
 
 
 def risk_rank(candidate: Candidate) -> int:

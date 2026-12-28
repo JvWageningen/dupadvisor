@@ -17,8 +17,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from dupadvisor.classify import build_candidates, is_system_path
+from dupadvisor.classify import agent_summary, build_candidates, is_system_path
 from dupadvisor.commands import delete_commands, preferred_shell
+from dupadvisor.integrity import annotate_integrity
 from dupadvisor.llm import algorithmic_advice, ask_llm, discover_local
 from dupadvisor.scanner import (
     DuplicateGroup,
@@ -68,6 +69,7 @@ class AppState:
             entries = walk_files(roots, excludes)
             cache = load_cache(self.cache_path)
             groups = find_duplicates(entries, workers=workers, cache=cache)
+            annotate_integrity(groups)
             save_cache(self.cache_path, cache)
             with self.lock:
                 self.entries, self.groups = entries, groups
@@ -248,6 +250,7 @@ class Handler(BaseHTTPRequestHandler):
                         "duplicate_reclaimable": sum(g.reclaimable for g in self.state.groups),
                         "candidates": [c.to_dict() for c in self.state.candidates],
                         "advice": list(self.state.advice),
+                        "agent_summary": agent_summary(self.state.candidates),
                     },
                 )
         if parsed.path == "/api/files":

@@ -7,6 +7,7 @@ import json
 import sys
 
 from dupadvisor.classify import build_candidates
+from dupadvisor.integrity import annotate_integrity
 from dupadvisor.llm import algorithmic_advice, ask_llm
 from dupadvisor.scanner import find_duplicates, walk_files
 
@@ -47,6 +48,7 @@ def main(argv: list[str] | None = None) -> int:
 
     entries = walk_files(args.roots)
     groups = find_duplicates(entries, workers=args.workers)
+    annotate_integrity(groups)
     if args.command == "scan":
         _emit(
             {

@@ -60,6 +60,7 @@ textarea{width:100%;min-height:60px}
 <script>
 const $=id=>document.getElementById(id);
 const fmt=n=>new Intl.NumberFormat().format(n);
+const mb=n=>(n/1048576).toFixed(1)+' MB';
 async function j(url,opt){const r=await fetch(url,opt);const d=await r.json().catch(()=>({}));if(!r.ok)throw d;return d;}
 async function loadModels(){
   try{
@@ -94,17 +95,20 @@ $('adviseBtn').onclick=async()=>{try{await j('/api/advise',{method:'POST',header
   body:JSON.stringify({use_llm:$('useLlm').checked,only_ambiguous:$('onlyAmbiguous').checked,base_url:$('baseUrl').value||$('detectedBase').textContent.replace(/^Detected at /,'').split(' ')[0]||undefined,model:$('model').value||$('modelSelect').value||undefined})});poll();}catch(e){alert(e.error||e)}};
 async function search(){const d=await j('/api/files?q='+encodeURIComponent($('q').value)+'&limit=200');
   $('fileCount').textContent=`${fmt(d.total)} matches`;
-  $('files').innerHTML=d.files.map(f=>`<tr><td>${f.path.replace(/</g,'&lt;')}</td><td>${fmt(f.size)}</td><td>${f.ext}</td></tr>`).join('');}
+  $('files').innerHTML=d.files.map(f=>`<tr><td>${f.path.replace(/</g,'&lt;')}</td><td>${mb(f.size)}</td><td>${f.ext}</td></tr>`).join('');}
 $('searchBtn').onclick=search; $('q').addEventListener('keydown',e=>{if(e.key==='Enter')search();});
 async function renderResults(){
   const d=await j('/api/results');
-  $('summary').innerHTML=`<b>${fmt(d.file_count)} files</b> · ${fmt(d.total_bytes)} bytes · `+
-    `<b>${fmt(d.duplicate_reclaimable)} bytes</b> reclaimable in ${d.duplicate_groups.length} duplicate groups · ${d.candidates.length} candidates`;
+  $('summary').innerHTML=`<b>${fmt(d.file_count)} files</b> · ${mb(d.total_bytes)} · `+
+    `<b>${mb(d.duplicate_reclaimable)}</b> reclaimable in ${d.duplicate_groups.length} duplicate groups · ${d.candidates.length} candidates`+
+    (d.agent_summary&&d.agent_summary.candidates?` · 🤖 agent folders: <b>${d.agent_summary.candidates}</b> candidates (${mb((d.agent_summary.reclaimable_by_risk||{}).low||0)} low-risk)`:'');
   const pct=d.total_bytes?100*d.duplicate_reclaimable/d.total_bytes:0;
   $('healthfill').style.width=Math.min(100,pct)+'%';
   $('healthText').textContent=pct>10?'Health: heavy duplication — duplicates alone reclaim '+pct.toFixed(1)+'% of scanned bytes.':pct>1?'Health: moderate duplication ('+pct.toFixed(1)+'%).':'Health: little duplication ('+pct.toFixed(1)+'%).';
   $('dups').innerHTML=d.duplicate_groups.map(g=>{const keep=g.files.reduce((m,f)=>f.mtime_ns>m.mtime_ns?f:m,g.files[0]);
-    return `<p><b>${g.files.length}×</b> ${fmt(g.size)} bytes, reclaimable ${fmt(g.reclaimable)} — SHA-256 ${g.sha256.slice(0,12)}…</p>`+
+    return `<p><b>${g.files.length}×</b> ${mb(g.size)}, reclaimable ${mb(g.reclaimable)} — SHA-256 ${g.sha256.slice(0,12)}…`+
+    (g.integrity==='corrupt'?` — <b style="color:var(--error)">⚠ CORRUPT: ${g.integrity_detail} (all copies identical)</b>`:
+     g.integrity==='ok'?` — ✓ integrity OK`:'')+`</p>`+
     g.files.map(f=>`<div><code>${f.path.replace(/</g,'&lt;')}</code>${f.path===keep.path?' — <b>keep (most recent)</b>':''}</div>`).join('');}).join('')||'No duplicates.';
   $('adviceError').textContent=d.advice_error||'';
   renderAdvice(d.advice);
@@ -113,7 +117,7 @@ function oneClick(a){return a.action==='delete'&&a.risk==='low';}
 let pending=null;
 function askConfirm(items,why){
   pending=items;
-  $('confirmText').textContent=why+` (${items.length} file${items.length>1?'s':''}, ${fmt(items.reduce((s,a)=>s+a.size,0))} bytes)`;
+  $('confirmText').textContent=why+` (${items.length} file${items.length>1?'s':''}, ${mb(items.reduce((s,a)=>s+a.size,0))})`;
   $('confirmList').innerHTML=items.map(a=>`<li><code>${a.path.replace(/</g,'&lt;')}</code> — ${a.risk} risk, ${a.kind}</li>`).join('');
   $('confirmCmd').textContent='rm -- '+items.map(a=>"'" + a.path.replace(/'/g,"'\\''") + "'").join(' ');
   $('confirm').showModal();
@@ -135,7 +139,7 @@ function renderAdvice(advice){
       if(!items.length)continue;
       html+=`<h3><span class="badge ${risk}">${risk}</span> ${kind} (${items.length})</h3>`;
       for(const a of items){
-        html+=`<div><b>${a.action}</b> <span class="badge ${a.risk}">${a.risk}</span> ${fmt(a.size)} bytes · ${a.source} · confidence ${a.confidence}<br>
+        html+=`<div><b>${a.action}</b> <span class="badge ${a.risk}">${a.risk}</span> ${mb(a.size)} · ${a.source} · confidence ${a.confidence}${a.integrity==='corrupt'?' · <b style="color:var(--error)">⚠ corrupt (all copies identical)</b>':''}<br>
         <code>${a.path.replace(/</g,'&lt;')}</code><br>${a.keeper?`Keep (most recent): <code>${a.keeper.replace(/</g,'&lt;')}</code><br>`:''}<em>${(a.reason||'').replace(/</g,'&lt;')}</em><br>
         ${a.action==='delete'?(oneClick(a)?`<button onclick="delOne(${JSON.stringify(a)})">Delete</button>`:`<button onclick="delOne(${JSON.stringify(a)})">Delete (confirm)…</button>`):''}
         <button onclick="showCmd(${JSON.stringify(a)})">Show delete command</button></div><hr>`;

@@ -58,6 +58,9 @@ class DuplicateGroup:
     sha256: str
     size: int
     files: list[FileEntry] = field(default_factory=list)
+    # Set by dupadvisor.integrity.annotate_integrity (media groups only).
+    integrity: str = "unknown"
+    integrity_detail: str = ""
 
     @property
     def reclaimable(self) -> int:
@@ -68,6 +71,8 @@ class DuplicateGroup:
             "sha256": self.sha256,
             "size": self.size,
             "reclaimable": self.reclaimable,
+            "integrity": self.integrity,
+            "integrity_detail": self.integrity_detail,
             "files": [f.to_dict() for f in self.files],
         }
 

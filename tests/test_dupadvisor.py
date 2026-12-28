@@ -4,10 +4,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from dupadvisor.classify import build_candidates, choose_keeper
+from dupadvisor.classify import _classify_unique, agent_summary, build_candidates, choose_keeper
 from dupadvisor.commands import delete_commands
+from dupadvisor.integrity import annotate_integrity, check_media
 from dupadvisor.llm import algorithmic_advice, ask_llm, choose_default, discover_models
-from dupadvisor.scanner import find_duplicates, walk_files
+from dupadvisor.scanner import FileEntry, find_duplicates, walk_files
 from dupadvisor.server import AppState, execute_delete
 
 
@@ -90,6 +91,84 @@ class ClassifierTests(unittest.TestCase):
         # Tie on mtime: visible beats hidden, then shortest path.
         tied = [FileEntry("/x/.h", 1, 5, ""), FileEntry("/x/v", 1, 5, "")]
         self.assertEqual(choose_keeper(tied).path, "/x/v")
+
+
+def _entry(path: str, size: int = 10, age_days: float = 10.0) -> FileEntry:
+    import time
+
+    return FileEntry(path, size, int(time.time_ns() - age_days * 86400e9), Path(path).suffix)
+
+
+class IntegrityTests(unittest.TestCase):
+    def test_valid_jpeg_ok_truncated_corrupt(self):
+        root = make_tree(
+            {
+                "ok.jpg": b"\xff\xd8\xff\xe0\x00\x04ab\xff\xda\xff\xd9",
+                "bad.jpg": b"\xff\xd8\xff\xe0\x00\x04ab",
+            }
+        )
+        self.assertEqual(check_media(root / "ok.jpg").status, "ok")
+        self.assertEqual(check_media(root / "bad.jpg").status, "corrupt")
+
+    def test_png_bad_crc_and_mp4_missing_moov(self):
+        import struct
+        import zlib
+
+        chunk = struct.pack(">I", 13) + b"IHDR" + b"\x00" * 13
+        good = struct.pack(">I", zlib.crc32(b"IHDR" + b"\x00" * 13) & 0xFFFFFFFF)
+        root = make_tree(
+            {
+                "ok.png": b"\x89PNG\r\n\x1a\n"
+                + chunk
+                + good
+                + struct.pack(">I", 0)
+                + b"IEND"
+                + struct.pack(">I", zlib.crc32(b"IEND") & 0xFFFFFFFF),
+                "bad.png": b"\x89PNG\r\n\x1a\n" + chunk + struct.pack(">I", 0),
+                "no-moov.mp4": struct.pack(">I", 8) + b"ftyp" + struct.pack(">I", 8) + b"mdat",
+            }
+        )
+        self.assertEqual(check_media(root / "ok.png").status, "ok")
+        self.assertEqual(check_media(root / "bad.png").status, "corrupt")
+        self.assertEqual(check_media(root / "no-moov.mp4").status, "corrupt")
+
+    def test_non_media_and_missing_are_unknown(self):
+        root = make_tree({"a.txt": b"hi"})
+        self.assertEqual(check_media(root / "a.txt").status, "unknown")
+        self.assertEqual(check_media(root / "nope.jpg").status, "unknown")
+
+    def test_corrupt_duplicate_group_flags_candidate(self):
+        root = make_tree({"a.jpg": b"\xff\xd8\xff\xda", "b.jpg": b"\xff\xd8\xff\xda"})
+        entries = walk_files([str(root)])
+        groups = annotate_integrity(find_duplicates(entries))
+        self.assertEqual(groups[0].integrity, "corrupt")
+        cands = build_candidates(entries, groups)
+        self.assertEqual(len(cands), 1)
+        self.assertEqual(cands[0].integrity, "corrupt")
+        self.assertIn("CORRUPT", cands[0].reason)
+
+
+class AgentTests(unittest.TestCase):
+    def test_agent_cache_low_auth_high_old_transcript_medium(self):
+        cache = _classify_unique(_entry("/home/u/.codex/cache/x.json"))
+        self.assertEqual((cache.kind, cache.risk), ("unique", "low"))
+        auth = _classify_unique(_entry("/home/u/.codex/auth.json", age_days=200))
+        self.assertEqual(auth.risk, "high")
+        recent = _classify_unique(_entry("/home/u/.claude/projects/p/s.jsonl", age_days=5))
+        self.assertEqual(recent.risk, "high")  # falls through: recent unique
+        old = _classify_unique(_entry("/home/u/.claude/projects/p/s.jsonl", age_days=120))
+        self.assertEqual(old.risk, "medium")
+        wal = _classify_unique(_entry("/home/u/.codex/logs_2.sqlite-wal"))
+        self.assertEqual(wal.risk, "medium")
+
+    def test_agent_summary_counts_only_agent_paths(self):
+        cands = [
+            _classify_unique(_entry("/home/u/.codex/cache/x.json")),
+            _classify_unique(_entry("/home/u/docs/old.pdf", age_days=300)),
+        ]
+        summary = agent_summary(cands)
+        self.assertEqual(summary["candidates"], 1)
+        self.assertEqual(summary["by_risk"], {"low": 1})
 
 
 class CommandTests(unittest.TestCase):
