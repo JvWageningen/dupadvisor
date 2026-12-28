@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>dupadvisor — scan, duplicates, LLM cleanup advice</title>
+<style>
+body{font-family:system-ui,sans-serif;max-width:1100px;margin:1rem auto;padding:0 1rem}
+.card{border:1px solid #bbb;border-radius:8px;padding:1rem;margin:.75rem 0}
+.badge{padding:.15rem .5rem;border-radius:99px;font-size:.8rem}
+.low{background:#d7f5d7}.medium{background:#fff3b0}.high{background:#ffc9c9}.forbidden{background:#ddd}
+button{cursor:pointer;padding:.4rem .8rem;margin:.2rem}
+table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid #ddd;padding:.35rem;text-align:left}
+code{word-break:break-all}
+dialog{max-width:640px;width:90%}dialog ul{max-height:300px;overflow:auto}
+#healthbar{height:10px;background:#eee;border-radius:5px} #healthfill{height:100%;background:#4caf50;border-radius:5px}
+textarea{width:100%;min-height:60px}
+</style></head><body>
+<h1>dupadvisor</h1>
+<p>Fast scan + SHA-256 duplicate detection (algorithmic). The local LLM only <em>advises</em> on metadata — it never deletes. Safe single deletes run on one click; bulk or risky deletes ask first.</p>
+
+<section class="card"><h2>1. Scan</h2>
+<label>Root directories (one per line — avoid scanning <code>/</code> or <code>C:\</code> wholesale):<br>
+<textarea id="roots" placeholder="/home/me/Downloads&#10;/home/me/Documents"></textarea></label>
+<label>Min age for unique-file candidates (days): <input id="minAge" type="number" value="0" min="0"></label>
+<button id="scanBtn">Scan</button>
+<span id="status">idle</span>
+<div id="summary"></div>
+<div id="healthbar" title="Reclaimable duplicate bytes as % of scanned total"><div id="healthfill" style="width:0%"></div></div>
+<p id="healthText"></p>
+</section>
+
+<section class="card"><h2>File browser</h2>
+<input id="q" placeholder="Search file names instantly…" style="width:60%">
+<button id="searchBtn">Search</button><span id="fileCount"></span>
+<table><thead><tr><th>Path</th><th>Size</th><th>Ext</th></tr></thead><tbody id="files"></tbody></table>
+</section>
+
+<section class="card"><h2>Duplicate groups</h2><div id="dups"></div></section>
+
+<section class="card"><h2>2. Advice</h2>
+<label><input type="checkbox" id="useLlm" checked> Ask local LLM (OpenAI-compatible)</label>
+<label>Base URL: <input id="baseUrl" size="40"></label>
+<label>Model: <input id="model" size="30"></label>
+<button id="adviseBtn">Get advice</button>
+<span id="adviceStatus"></span><p id="adviceError"></p>
+<div id="advice"></div>
+</section>
+
+<dialog id="confirm"><h3>Confirm deletion</h3><p id="confirmText"></p><ul id="confirmList"></ul>
+<pre><code id="confirmCmd"></code></pre>
+<button id="cancelConfirm">Cancel</button>
+<button id="doConfirm" style="background:#c62828;color:#fff">Delete</button></dialog>
+
+<script>
+const $=id=>document.getElementById(id);
+const fmt=n=>new Intl.NumberFormat().format(n);
+async function j(url,opt){const r=await fetch(url,opt);const d=await r.json().catch(()=>({}));if(!r.ok)throw d;return d;}
+async function loadConfig(){try{const c=await j('/api/config');$('baseUrl').value=c.llm_base_url;$('model').value=c.llm_model;}catch(e){}}
+async function poll(){
+  try{const s=await j('/api/status');$('status').textContent=`scan: ${s.status.scan} · advice: ${s.status.advice} · ${fmt(s.files)} files`;
+    if(s.status.scan==='done')renderResults();
+    if(s.status.advice==='done')renderResults();
+    if(s.status.scan==='running'||s.status.advice==='running')setTimeout(poll,1000);
+  }catch(e){setTimeout(poll,2000)}
+}
+$('scanBtn').onclick=async()=>{try{await j('/api/scan',{method:'POST',headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({roots:$('roots').value.split('\n').map(s=>s.trim()).filter(Boolean),min_age_days:+$('minAge').value})});poll();}catch(e){alert(e.error||e)}};
+$('adviseBtn').onclick=async()=>{try{await j('/api/advise',{method:'POST',headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({use_llm:$('useLlm').checked,base_url:$('baseUrl').value,model:$('model').value})});poll();}catch(e){alert(e.error||e)}};
+async function search(){const d=await j('/api/files?q='+encodeURIComponent($('q').value)+'&limit=200');
+  $('fileCount').textContent=`${fmt(d.total)} matches`;
+  $('files').innerHTML=d.files.map(f=>`<tr><td>${f.path.replace(/</g,'&lt;')}</td><td>${fmt(f.size)}</td><td>${f.ext}</td></tr>`).join('');}
+$('searchBtn').onclick=search; $('q').addEventListener('keydown',e=>{if(e.key==='Enter')search();});
+async function renderResults(){
+  const d=await j('/api/results');
+  $('summary').innerHTML=`<b>${fmt(d.file_count)} files</b> · ${fmt(d.total_bytes)} bytes · `+
+    `<b>${fmt(d.duplicate_reclaimable)} bytes</b> reclaimable in ${d.duplicate_groups.length} duplicate groups · ${d.candidates.length} candidates`;
+  const pct=d.total_bytes?100*d.duplicate_reclaimable/d.total_bytes:0;
+  $('healthfill').style.width=Math.min(100,pct)+'%';
+  $('healthText').textContent=pct>10?'Health: heavy duplication — duplicates alone reclaim '+pct.toFixed(1)+'% of scanned bytes.':pct>1?'Health: moderate duplication ('+pct.toFixed(1)+'%).':'Health: little duplication ('+pct.toFixed(1)+'%).';
+  $('dups').innerHTML=d.duplicate_groups.map(g=>`<p><b>${g.files.length}×</b> ${fmt(g.size)} bytes, reclaimable ${fmt(g.reclaimable)} — SHA-256 ${g.sha256.slice(0,12)}…</p>`+
+    g.files.map(f=>`<div><code>${f.path.replace(/</g,'&lt;')}</code></div>`).join('')).join('')||'No duplicates.';
+  $('adviceError').textContent=d.advice_error||'';
+  renderAdvice(d.advice);
+}
+function oneClick(a){return a.action==='delete'&&a.risk==='low';}
+let pending=null;
+function askConfirm(items,why){
+  pending=items;
+  $('confirmText').textContent=why+` (${items.length} file${items.length>1?'s':''}, ${fmt(items.reduce((s,a)=>s+a.size,0))} bytes)`;
+  $('confirmList').innerHTML=items.map(a=>`<li><code>${a.path.replace(/</g,'&lt;')}</code> — ${a.risk} risk, ${a.kind}</li>`).join('');
+  $('confirmCmd').textContent='rm -- '+items.map(a=>"'" + a.path.replace(/'/g,"'\\''") + "'").join(' ');
+  $('confirm').showModal();
+}
+$('cancelConfirm').onclick=()=>$('confirm').close();
+$('doConfirm').onclick=async()=>{$('confirm').close();await doDelete(pending,true);pending=null;};
+async function doDelete(items,confirm){
+  try{const d=await j('/api/delete',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({paths:items.map(a=>a.path),confirm})});
+    alert(`Deleted ${d.results.filter(r=>r.ok).length}/${d.results.length} file(s).`);renderResults();}
+  catch(e){if(e.error==='confirmation_required'){askConfirm(items,'The server requires confirmation: '+e.reason);}else alert(e.error||'Delete failed');}
+}
+function renderAdvice(advice){
+  const box=$('advice'); if(!advice.length){box.innerHTML='<p>No advice yet — scan first, then ask for advice.</p>';return;}
+  let html='';
+  for(const risk of ['low','medium','high','forbidden']){
+    for(const kind of ['duplicate','unique']){
+      const items=advice.filter(a=>a.risk===risk&&a.kind===kind);
+      if(!items.length)continue;
+      html+=`<h3><span class="badge ${risk}">${risk}</span> ${kind} (${items.length})</h3>`;
+      for(const a of items){
+        html+=`<div><b>${a.action}</b> <span class="badge ${a.risk}">${a.risk}</span> ${fmt(a.size)} bytes · ${a.source} · confidence ${a.confidence}<br>
+        <code>${a.path.replace(/</g,'&lt;')}</code><br><em>${(a.reason||'').replace(/</g,'&lt;')}</em><br>
+        ${a.action==='delete'?(oneClick(a)?`<button onclick="delOne(${JSON.stringify(a)})">Delete</button>`:`<button onclick="delOne(${JSON.stringify(a)})">Delete (confirm)…</button>`):''}
+        <button onclick="showCmd(${JSON.stringify(a)})">Show delete command</button></div><hr>`;
+      }
+      const del=items.filter(a=>a.action==='delete');
+      if(del.length>1)html+=`<button onclick="delBulk(${JSON.stringify(del)})">Delete all ${del.length} in this group…</button>`;
+    }
+  }
+  box.innerHTML=html;
+}
+async function delOne(a){ if(oneClick(a)){await doDelete([a],false);} else askConfirm([a],'Risky or unique-file delete.'); }
+async function delBulk(items){ askConfirm(items,'Bulk delete.'); }
+async function showCmd(a){const d=await j('/api/commands',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({paths:[a.path]})});alert(d.posix+'\n\n'+d.powershell);}
+loadConfig(); poll();
+</script></body></html>

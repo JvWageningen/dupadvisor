@@ -1,0 +1,280 @@
+"""Algorithmic risk classification. The LLM never assigns risk or kind.
+
+Kind:   ``duplicate`` (extra copy; one keeper stays) or ``unique`` (only copy).
+Risk:   ``low`` = readily deletable / regenerable, ``medium`` = probably safe
+        but only if the user still needs it, ``high`` = deleting may lose
+        irreplaceable or needed data.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+from dupadvisor.scanner import (
+    REGENERABLE_SUFFIXES,
+    TEMP_NAMES,
+    TEMP_SUFFIXES,
+    DuplicateGroup,
+    FileEntry,
+)
+
+# Extensions whose loss is usually painful and whose contents are not
+# reliably re-downloadable: documents, code, databases, keys, photos.
+HIGH_UNIQUE_EXTS = {
+    ".doc",
+    ".docx",
+    ".odt",
+    ".rtf",
+    ".pdf",
+    ".xls",
+    ".xlsx",
+    ".ods",
+    ".ppt",
+    ".pptx",
+    ".py",
+    ".js",
+    ".ts",
+    ".java",
+    ".c",
+    ".cpp",
+    ".h",
+    ".rs",
+    ".go",
+    ".rb",
+    ".php",
+    ".sh",
+    ".ps1",
+    ".sql",
+    ".db",
+    ".sqlite",
+    ".sqlite3",
+    ".key",
+    ".pem",
+    ".p12",
+    ".pfx",
+    ".jpg",
+    ".jpeg",
+    ".png",
+    ".gif",
+    ".tif",
+    ".tiff",
+    ".raw",
+    ".cr2",
+    ".nef",
+    ".zip",
+    ".tar",
+    ".gz",
+    ".7z",
+    ".rar",
+    ".bak",
+}
+# Usually re-downloadable / regenerable media and installers.
+LOW_UNIQUE_EXTS = {
+    ".mp3",
+    ".flac",
+    ".ogg",
+    ".wav",
+    ".mp4",
+    ".mkv",
+    ".avi",
+    ".mov",
+    ".webm",
+    ".iso",
+    ".img",
+    ".msi",
+    ".exe",
+    ".dmg",
+    ".pkg",
+    ".apk",
+}
+SYSTEM_NAMES = {".gitignore", ".env", "id_rsa", "id_ed25519", "authorized_keys"}
+RECENT_DAYS = 30
+OLD_DAYS = 180
+
+
+@dataclass(frozen=True)
+class Candidate:
+    """One file that might be deleted, with algorithmic justification."""
+
+    path: str
+    size: int
+    ext: str
+    age_days: float
+    kind: str  # "duplicate" | "unique"
+    risk: str  # "low" | "medium" | "high"
+    reason: str
+    reclaimable: int = 0
+    sha256: str | None = None
+    keeper: str | None = None
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+def choose_keeper(files: list[FileEntry]) -> FileEntry:
+    """Deterministic keeper: visible over hidden, shortest path, oldest mtime."""
+    return sorted(
+        files,
+        key=lambda f: (Path(f.path).name.startswith("."), len(f.path), f.mtime_ns),
+    )[0]
+
+
+FORBIDDEN_NAMES = {"pagefile.sys", "hiberfil.sys", "swapfile.sys"}
+FORBIDDEN_PARTS = {"windows", "program files", "$recycle.bin", "system volume information"}
+
+
+def _classify_unique(entry: FileEntry) -> Candidate:
+    name = Path(entry.path).name.lower()
+    parts = {p.lower() for p in Path(entry.path).parts}
+    if name in FORBIDDEN_NAMES or parts & FORBIDDEN_PARTS or is_system_path(entry.path):
+        return Candidate(
+            entry.path,
+            entry.size,
+            entry.ext,
+            entry.age_days,
+            "unique",
+            "forbidden",
+            "System path; never a deletion candidate.",
+        )
+    if entry.size == 0:
+        return Candidate(
+            entry.path, 0, entry.ext, entry.age_days, "unique", "low", "Empty file; holds no data."
+        )
+    if name in TEMP_NAMES or entry.ext in TEMP_SUFFIXES:
+        return Candidate(
+            entry.path,
+            entry.size,
+            entry.ext,
+            entry.age_days,
+            "unique",
+            "low",
+            "Temporary / OS metadata file.",
+        )
+    if entry.ext in REGENERABLE_SUFFIXES:
+        return Candidate(
+            entry.path,
+            entry.size,
+            entry.ext,
+            entry.age_days,
+            "unique",
+            "low",
+            "Regenerated automatically from source code.",
+        )
+    config_suffixes = (".ini", ".cfg", ".conf", ".toml", ".yaml", ".yml", ".json")
+    if name in SYSTEM_NAMES or name.endswith(config_suffixes):
+        return Candidate(
+            entry.path,
+            entry.size,
+            entry.ext,
+            entry.age_days,
+            "unique",
+            "high",
+            "Configuration or credential file; deleting may break setup.",
+        )
+    if entry.ext in HIGH_UNIQUE_EXTS:
+        risk = "high" if entry.age_days < OLD_DAYS else "medium"
+        return Candidate(
+            entry.path,
+            entry.size,
+            entry.ext,
+            entry.age_days,
+            "unique",
+            risk,
+            "Only copy of document/code/photo/archive; not safely re-downloadable.",
+        )
+    if entry.ext in LOW_UNIQUE_EXTS:
+        risk = "low" if entry.age_days >= RECENT_DAYS else "medium"
+        return Candidate(
+            entry.path,
+            entry.size,
+            entry.ext,
+            entry.age_days,
+            "unique",
+            risk,
+            "Media/installer; usually re-downloadable.",
+        )
+    if entry.age_days >= OLD_DAYS:
+        return Candidate(
+            entry.path,
+            entry.size,
+            entry.ext,
+            entry.age_days,
+            "unique",
+            "medium",
+            "Only copy, untouched for 180+ days.",
+        )
+    return Candidate(
+        entry.path,
+        entry.size,
+        entry.ext,
+        entry.age_days,
+        "unique",
+        "high",
+        "Only copy, recently used; keep by default.",
+    )
+
+
+def build_candidates(
+    entries: list[FileEntry],
+    groups: list[DuplicateGroup],
+    min_age_days: float = 0.0,
+) -> list[Candidate]:
+    """Duplicate extras (keeper excluded) + notable unique files.
+
+    Unique candidates are only reported when they look deletable: temp /
+    regenerable / empty, old, or re-downloadable media. Fresh unique
+    documents are deliberately not candidates.
+    """
+    seen_hashes: set[str] = set()
+    candidates: list[Candidate] = []
+    for group in groups:
+        keeper = choose_keeper(group.files)
+        seen_hashes.add(group.sha256)
+        for entry in group.files:
+            if entry.path == keeper.path:
+                continue
+            candidates.append(
+                Candidate(
+                    path=entry.path,
+                    size=entry.size,
+                    ext=entry.ext,
+                    age_days=entry.age_days,
+                    kind="duplicate",
+                    risk="low",
+                    reason=f"Exact duplicate of {keeper.path} (SHA-256 {group.sha256[:12]}…).",
+                    reclaimable=group.size,
+                    sha256=group.sha256,
+                    keeper=keeper.path,
+                )
+            )
+    hashed_paths = {e.path for g in groups for e in g.files}
+    for entry in entries:
+        if entry.path in hashed_paths:
+            continue
+        cand = _classify_unique(entry)
+        # High/forbidden uniques are not deletion candidates; the rules keep them.
+        if cand.risk in ("high", "forbidden") or entry.age_days < min_age_days:
+            continue
+        candidates.append(cand)
+    return sort_candidates(candidates)
+
+
+def risk_rank(candidate: Candidate) -> int:
+    return {"low": 0, "medium": 1, "high": 2, "forbidden": 3}[candidate.risk]
+
+
+def sort_candidates(candidates: list[Candidate]) -> list[Candidate]:
+    return sorted(candidates, key=lambda c: (risk_rank(c), -c.size, c.path))
+
+
+def reclaimable_bytes(candidates: list[Candidate]) -> int:
+    return sum(c.size for c in candidates)
+
+
+def is_system_path(path: str) -> bool:
+    normalized = path.replace("\\", "/")
+    return os.path.isabs(path) and normalized.startswith(
+        ("/etc/", "/usr/", "/bin/", "/sbin/", "/windows/", "c:/windows/")
+    )

@@ -1,0 +1,181 @@
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+
+from dupadvisor.classify import build_candidates, choose_keeper
+from dupadvisor.commands import delete_commands
+from dupadvisor.llm import algorithmic_advice, ask_llm
+from dupadvisor.scanner import find_duplicates, walk_files
+from dupadvisor.server import AppState, execute_delete
+
+
+def make_tree(files: dict[str, bytes]) -> Path:
+    root = Path(tempfile.mkdtemp())
+    for rel, data in files.items():
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+    return root
+
+
+class ScannerTests(unittest.TestCase):
+    def test_finds_exact_duplicates_only(self):
+        root = make_tree(
+            {
+                "a.bin": b"same-content",
+                "sub/b.bin": b"same-content",
+                "c.bin": b"diff-content!",
+                "unique.txt": b"x",
+            }
+        )
+        groups = find_duplicates(walk_files([str(root)]))
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0].reclaimable, len(b"same-content"))
+        self.assertEqual(len(groups[0].files), 2)
+
+    def test_same_size_different_content_is_not_duplicate(self):
+        root = make_tree({"a.bin": b"AAAA", "b.bin": b"BBBB"})
+        self.assertEqual(find_duplicates(walk_files([str(root)])), [])
+
+    def test_symlink_skipped(self):
+        root = make_tree({"real.txt": b"data"})
+        try:
+            os.symlink(root / "real.txt", root / "link.txt")
+        except OSError:
+            self.skipTest("symlinks unavailable")
+        self.assertEqual(len(walk_files([str(root)])), 1)
+
+    def test_hash_cache_survives_second_scan(self):
+        root = make_tree({"a.bin": b"cached", "b.bin": b"cached"})
+        cache: dict = {}
+        first = find_duplicates(walk_files([str(root)]), cache=cache)
+        self.assertEqual(len(first), 1)
+        self.assertTrue(cache)
+        second = find_duplicates(walk_files([str(root)]), cache=cache)
+        self.assertEqual([g.sha256 for g in first], [g.sha256 for g in second])
+
+
+class ClassifierTests(unittest.TestCase):
+    def test_duplicate_extras_low_and_keeper_excluded(self):
+        root = make_tree({"a/x.bin": b"dup", "b/y.bin": b"dup"})
+        entries = walk_files([str(root)])
+        cands = build_candidates(entries, find_duplicates(entries))
+        self.assertEqual(len(cands), 1)
+        self.assertEqual((cands[0].kind, cands[0].risk), ("duplicate", "low"))
+
+    def test_fresh_document_is_not_a_candidate(self):
+        root = make_tree({"report.docx": b"important"})
+        cands = build_candidates(walk_files([str(root)]), [])
+        self.assertEqual(cands, [])
+
+    def test_system_path_is_forbidden_not_candidate(self):
+        root = make_tree({"Windows/pagefile.sys": b"x"})
+        # is_system_path checks absolute system roots; simulate via classify helper path
+        from dupadvisor.classify import _classify_unique
+        from dupadvisor.scanner import FileEntry
+
+        cand = _classify_unique(FileEntry(str(root / "Windows/pagefile.sys"), 1, 0, ".sys"))
+        self.assertEqual(cand.risk, "forbidden")
+
+    def test_keeper_prefers_visible_shortest(self):
+        entries = walk_files([str(make_tree({".hidden": b"1", "a": b"1"}))])
+        self.assertEqual(choose_keeper(entries).path.endswith("/a"), True)
+
+
+class CommandTests(unittest.TestCase):
+    def test_quoting(self):
+        cmds = delete_commands(["/tmp/it's a file.txt"])
+        self.assertIn("'\\''", cmds["posix"])
+        self.assertIn("it''s", cmds["powershell"])
+        self.assertEqual(delete_commands([]), {"posix": "", "powershell": ""})
+
+
+class LLMTests(unittest.TestCase):
+    def _candidates(self):
+        root = make_tree({"a.bin": b"dup", "b.bin": b"dup"})
+        entries = walk_files([str(root)])
+        return build_candidates(entries, find_duplicates(entries))
+
+    def test_llm_cannot_advise_unknown_path_or_raise_risk(self):
+        cands = self._candidates()
+
+        def fake(payload, base, key, timeout):
+            content = json.dumps(
+                [
+                    {"path": cands[0].path, "action": "delete", "reason": "ok", "confidence": 2},
+                    {"path": "/etc/passwd", "action": "delete", "reason": "no", "confidence": 1},
+                ]
+            )
+            return {"choices": [{"message": {"content": content}}]}
+
+        advice, error = ask_llm(cands, model="fake", transport=fake)
+        self.assertIsNone(error)
+        self.assertEqual(len(advice), len(cands))
+        self.assertNotIn("/etc/passwd", {a.path for a in advice})
+        self.assertTrue(all(a.confidence <= 1.0 for a in advice))
+
+    def test_unreachable_llm_falls_back_to_algorithmic(self):
+        def boom(*args):
+            raise OSError("no server")
+
+        advice, error = ask_llm(self._candidates(), model="fake", transport=boom)
+        self.assertIn("unavailable", error)
+        self.assertTrue(all(a.source == "algorithmic" for a in advice))
+
+    def test_algorithmic_advice_keeps_high_risk(self):
+        advice = algorithmic_advice(self._candidates())
+        self.assertEqual([a.action for a in advice], ["delete"])
+
+
+class DeleteGateTests(unittest.TestCase):
+    def _state(self):
+        root = make_tree(
+            {
+                "a.bin": b"dup1",
+                "b.bin": b"dup1",
+                "c.bin": b"dup2",
+                "d.bin": b"dup2",
+                "e.bin": b"other",
+            }
+        )
+        state = AppState(cache_path=str(Path(root) / "cache.json"))
+        state.roots = [str(root)]
+        state.entries = walk_files([str(root)])
+        state.groups = find_duplicates(state.entries)
+        state.candidates = build_candidates(state.entries, state.groups)
+        return state, root
+
+    def test_single_low_duplicate_one_click(self):
+        state, root = self._state()
+        extra = state.candidates[0].path
+        code, _ = execute_delete(state, [extra], confirm=False)
+        self.assertEqual(code, 200)
+        self.assertFalse(os.path.exists(extra))
+        self.assertTrue(os.path.exists(root / "a.bin") or os.path.exists(root / "b.bin"))
+
+    def test_bulk_requires_confirmation(self):
+        state, _ = self._state()
+        paths = [c.path for c in state.candidates]
+        code, payload = execute_delete(state, paths, confirm=False)
+        self.assertEqual(code, 409)
+        self.assertEqual(payload["error"], "confirmation_required")
+
+    def test_last_copy_requires_confirmation(self):
+        state, _ = self._state()
+        paths = [f.path for g in state.groups for f in g.files]
+        code, _ = execute_delete(state, paths, confirm=False)
+        self.assertEqual(code, 409)
+        code, payload = execute_delete(state, paths, confirm=True)
+        self.assertEqual(code, 200)
+        self.assertTrue(all(r["ok"] for r in payload["results"]))
+
+    def test_unknown_path_rejected(self):
+        state, _ = self._state()
+        code, _ = execute_delete(state, ["/tmp/not-scanned"], confirm=True)
+        self.assertEqual(code, 400)
+
+
+if __name__ == "__main__":
+    unittest.main()
