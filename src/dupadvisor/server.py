@@ -79,7 +79,7 @@ class AppState:
         # Entries are published as soon as the walk finishes so the file
         # view and treemap work while duplicate hashing runs in phase 2.
         try:
-            entries = walk_files(roots, excludes)
+            entries = walk_files(roots, excludes, workers=workers)
             with self.lock:
                 self.entries = entries
                 self.scanned_at = datetime.now().isoformat(timespec="seconds")

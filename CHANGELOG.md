@@ -1,5 +1,22 @@
 # Changelog
 
+## 2026-12-29 — `/mnt/shared` scan speed: dynamic parallel walk, sample-hash cache; fold-out Folders view
+
+- **Parallel walk**: `walk_files` now hands directories out one level at
+  a time from a shared queue instead of a single-threaded `os.scandir`
+  walk. Measured on `/mnt/shared` (204,945 entries): 49.2 s → 23.4 s.
+  A coarse top-level split only reached 40.5 s (one huge directory
+  dominated); per-directory jobs fix the imbalance.
+- **Sample-hash caching**: `find_duplicates` now caches head+tail
+  sample hashes alongside full SHA-256, keyed by `path\0size\0mtime_ns`.
+  Warm re-scans skip re-reading ~24 GB of samples: 61 s → 9.9 s for
+  `/mnt/shared`. Cold hashing is 153.5 s (was 179.7 s). CLI now uses
+  the same persistent `$TMPDIR` hash cache as the server.
+- **Fold-out Folders view**: the folder table defaults to roots +
+  top folders only; ▸/▾ chevrons expand and collapse subtrees locally
+  (the tree endpoint already returns complete children). Verified in
+  headless Chrome: 7 rows collapsed, 7→15→18 expanding, back to 7.
+
 ## 2026-12-28 — Tree View showed nothing: stale server process
 
 - Root cause: the supervised `dupadvisor` server process predated the

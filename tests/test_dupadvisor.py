@@ -66,6 +66,33 @@ class ScannerTests(unittest.TestCase):
         second = find_duplicates(walk_files([str(root)]), cache=cache)
         self.assertEqual([g.sha256 for g in first], [g.sha256 for g in second])
 
+    def test_parallel_walk_matches_sequential(self):
+        root = make_tree(
+            {
+                "top.txt": b"t",
+                "d1/a.bin": b"1",
+                "d1/deep/b.bin": b"2",
+                "d2/c.bin": b"3",
+                ".git/ignored.bin": b"x",
+                "d3/node_modules/pkg.js": b"y",
+            }
+        )
+        seq = walk_files([str(root)], workers=1)
+        par = walk_files([str(root)], workers=8)
+        self.assertEqual([e.path for e in seq], [e.path for e in par])
+        self.assertEqual(len(par), 4)  # .git and node_modules invisible in both
+
+    def test_sample_cache_avoids_rereading_files(self):
+        root = make_tree({"a.bin": b"same", "b.bin": b"same"})
+        entries = walk_files([str(root)])
+        cache: dict = {}
+        self.assertEqual(len(find_duplicates(entries, cache=cache)), 1)
+        for entry in entries:  # files gone: any re-read would fail
+            Path(entry.path).unlink()
+        groups = find_duplicates(entries, cache=cache)
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(len(groups[0].files), 2)
+
 
 class ClassifierTests(unittest.TestCase):
     def test_duplicate_extras_low_and_keeper_excluded(self):

@@ -12,6 +12,7 @@ import fnmatch
 import hashlib
 import json
 import os
+import threading
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
@@ -84,43 +85,103 @@ def _is_excluded(rel_parts: tuple[str, ...], patterns: list[str]) -> bool:
     return False
 
 
-def walk_files(roots: list[str], excludes: list[str] | None = None) -> list[FileEntry]:
-    """Walk roots with os.scandir; symlinks and special files are skipped."""
-    patterns = list(DEFAULT_EXCLUDES if excludes is None else excludes)
+def _scan_dir(
+    start: Path, root: Path, patterns: list[str]
+) -> tuple[list[FileEntry], list[tuple[Path, Path]]]:
+    """Scan one directory level: return its files and subdirectories to visit."""
     entries: list[FileEntry] = []
-    for root in roots:
-        stack = [Path(root)]
-        while stack:
-            current = stack.pop()
-            try:
-                with os.scandir(current) as it:
-                    children = list(it)
-            except OSError:
+    subdirs: list[tuple[Path, Path]] = []
+    try:
+        with os.scandir(start) as it:
+            children = list(it)
+    except OSError:
+        return entries, subdirs
+    for child in children:
+        try:
+            if child.is_symlink():
                 continue
-            for child in children:
-                try:
-                    if child.is_symlink():
-                        continue
-                    if child.is_dir(follow_symlinks=False):
-                        if child.name not in patterns:
-                            stack.append(Path(child.path))
-                    elif child.is_file(follow_symlinks=False):
-                        st = child.stat(follow_symlinks=False)
-                        rel = Path(child.path).relative_to(Path(root)).parts
-                        if _is_excluded(rel, patterns):
-                            continue
-                        entries.append(
-                            FileEntry(
-                                path=child.path,
-                                size=st.st_size,
-                                mtime_ns=st.st_mtime_ns,
-                                ext=Path(child.name).suffix.lower(),
-                            )
-                        )
-                except OSError:
+            if child.is_dir(follow_symlinks=False):
+                if child.name not in patterns:
+                    subdirs.append((Path(child.path), root))
+            elif child.is_file(follow_symlinks=False):
+                st = child.stat(follow_symlinks=False)
+                rel = Path(child.path).relative_to(root).parts
+                if _is_excluded(rel, patterns):
                     continue
-    entries.sort(key=lambda e: e.path)
-    return entries
+                entries.append(
+                    FileEntry(
+                        path=child.path,
+                        size=st.st_size,
+                        mtime_ns=st.st_mtime_ns,
+                        ext=Path(child.name).suffix.lower(),
+                    )
+                )
+        except OSError:
+            continue
+    return entries, subdirs
+
+
+def walk_files(
+    roots: list[str], excludes: list[str] | None = None, workers: int = 8
+) -> list[FileEntry]:
+    """Walk roots with os.scandir; symlinks and special files are skipped.
+
+    Directories are handed out one level at a time from a shared queue, so
+    workers stay busy even when one top-level directory dominates: on
+    metadata-heavy filesystems (FUSE/NFS) a single-threaded walk is
+    dominated by per-entry stat() syscalls.
+    """
+    patterns = list(DEFAULT_EXCLUDES if excludes is None else excludes)
+    if workers <= 1:
+        entries: list[FileEntry] = []
+        for root in roots:
+            stack = [(Path(root), Path(root))]
+            while stack:
+                start, root_path = stack.pop()
+                found, subdirs = _scan_dir(start, root_path, patterns)
+                entries.extend(found)
+                stack.extend(subdirs)
+        entries.sort(key=lambda e: e.path)
+        return entries
+
+    from queue import Empty, Queue
+
+    queue: Queue[tuple[Path, Path]] = Queue()
+    lock = threading.Lock()
+    pending = 0  # jobs queued or being processed; 0 means the walk is done
+
+    def enqueue(job: tuple[Path, Path]) -> None:
+        nonlocal pending
+        with lock:
+            pending += 1
+        queue.put(job)
+
+    for root in roots:
+        enqueue((Path(root), Path(root)))
+
+    results: list[FileEntry] = []
+
+    def worker() -> None:
+        nonlocal pending
+        while True:
+            try:
+                start, root_path = queue.get(timeout=0.5)
+            except Empty:
+                with lock:
+                    if pending == 0:
+                        return
+                continue
+            found, subdirs = _scan_dir(start, root_path, patterns)
+            results.extend(found)
+            for subdir in subdirs:
+                enqueue(subdir)
+            with lock:
+                pending -= 1
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        list(pool.map(lambda _: worker(), range(workers)))
+    results.sort(key=lambda e: e.path)
+    return results
 
 
 def _sample_hash(path: str, size: int) -> str | None:
@@ -163,9 +224,17 @@ def find_duplicates(
         return []
 
     def hashed(entry: FileEntry) -> FileEntry:
+        key = f"{entry.path}\0{entry.size}\0{entry.mtime_ns}"
+        if cache is not None and (hit := cache.get(key)):
+            if hit.get("sample"):
+                return FileEntry(**{**entry.to_dict(), "sha256": hit["sample"]})
         sample = _sample_hash(entry.path, entry.size)
         if sample is None:
             return entry
+        if cache is not None:
+            # Cache the sample too: a warm rescan then skips re-reading
+            # head+tail of every size-collision file (24 GB on /mnt/shared).
+            cache[key] = {**cache.get(key, {}), "sample": sample}
         # Full hash only if another file of same size shares the sample hash.
         return FileEntry(**{**entry.to_dict(), "sha256": sample})
 
@@ -181,11 +250,11 @@ def find_duplicates(
 
     def full(entry: FileEntry) -> FileEntry:
         key = f"{entry.path}\0{entry.size}\0{entry.mtime_ns}"
-        if cache is not None and (hit := cache.get(key)):
+        if cache is not None and (hit := cache.get(key)) and hit.get("sha256"):
             return FileEntry(**{**entry.to_dict(), "sha256": hit["sha256"]})
         digest = _full_hash(entry.path)
         if digest and cache is not None:
-            cache[f"{entry.path}\0{entry.size}\0{entry.mtime_ns}"] = {"sha256": digest}
+            cache[key] = {**cache.get(key, {}), "sha256": digest}
         return FileEntry(**{**entry.to_dict(), "sha256": digest})
 
     with ThreadPoolExecutor(max_workers=workers) as pool:

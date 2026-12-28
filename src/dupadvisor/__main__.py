@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+import tempfile
 
 from dupadvisor.classify import build_candidates
 from dupadvisor.integrity import annotate_integrity
 from dupadvisor.llm import algorithmic_advice, ask_llm
-from dupadvisor.scanner import find_duplicates, walk_files
+from dupadvisor.scanner import find_duplicates, load_cache, save_cache, walk_files
 
 
 def _parse_min_size(text: str) -> int:
@@ -68,8 +70,11 @@ def main(argv: list[str] | None = None) -> int:
             server.shutdown()
         return 0
 
-    entries = walk_files(args.roots)
-    groups = find_duplicates(entries, workers=args.workers)
+    entries = walk_files(args.roots, workers=args.workers)
+    cache_path = os.path.join(tempfile.gettempdir(), "dupadvisor-hash-cache.json")
+    cache = load_cache(cache_path)
+    groups = find_duplicates(entries, workers=args.workers, cache=cache)
+    save_cache(cache_path, cache)
     annotate_integrity(groups)
     if args.command == "scan":
         _emit(

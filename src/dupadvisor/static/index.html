@@ -43,6 +43,8 @@ th{color:var(--muted);font-size:.8rem;text-transform:uppercase;letter-spacing:.0
 tr.row-selected td{background:var(--accent2);color:#fff}
 tbody tr.clickable{cursor:pointer}tbody tr.clickable:hover td{background:var(--panel2)}
 .pctbar{display:inline-block;width:70px;height:8px;background:#0d1117;border-radius:99px;vertical-align:middle;overflow:hidden}
+.chevron{display:inline-block;width:1.1em;text-align:center;cursor:pointer;user-select:none;color:var(--muted)}
+.chevron[data-toggle]:hover{color:var(--accent)}
 .pctbar i{display:block;height:100%;background:var(--accent)}
 .swatch{display:inline-block;width:12px;height:12px;border-radius:3px;vertical-align:middle;margin-right:.4rem;border:1px solid rgba(255,255,255,.25)}
 .badge{display:inline-block;padding:.12rem .5rem;border-radius:99px;font-size:.75rem;font-weight:600}
@@ -193,6 +195,11 @@ async function j(url,opt){const r=await fetch(url,opt);const d=await r.json().ca
 
 let scanStart=null, lastScanPhase=null, lastAdviceState=null, selectedPath=null, selectedNode=null;
 let treeRoots=[], hoveredPath='', fileOffset=0, fileQuery='', results=null, sizeByPath={};
+let expandedFolders=new Set(), nodeByPath=new Map();
+function buildNodeMap(nodes){
+  nodeByPath=new Map();
+  (function walk(ns){for(const n of ns||[]){nodeByPath.set(n.path,n);walk(n.children);}})(nodes);
+}
 
 function setStatusBar(){
   const files=selectedNode!=null?(selectedNode.count??0):(results?results.file_count:0);
@@ -304,6 +311,8 @@ async function loadTree(){
   try{
     const d=await j('/api/tree?depth=3');
     treeRoots=d.roots||[];
+    buildNodeMap(treeRoots);
+    expandedFolders=new Set(treeRoots.map(r=>r.path)); /* top folders only; fold out on demand */
     renderFolderTable(treeRoots);
     renderTreemap(treeRoots);
   }catch(e){
@@ -325,7 +334,7 @@ function flattenTree(nodes,parentBytes,depth,out){
     const filesArr=Array.isArray(n.files)?n.files:[];
     const filesCount=n.count!=null&&n.folders!=null?Math.max(0,n.count-n.folders):filesArr.length;
     out.push({node:n,parentBytes,depth,filesCount});
-    if(n.children)flattenTree(n.children,n.bytes,depth+1,out);
+    if(n.children&&expandedFolders.has(n.path))flattenTree(n.children,n.bytes,depth+1,out);
   }
   return out;
 }
@@ -334,13 +343,23 @@ function renderFolderTable(roots){
   if(!rows.length){$('folderTable').innerHTML='<tr><td colspan="7" class="muted">No folders.</td></tr>';return;}
   $('folderTable').innerHTML=rows.map(({node,parentBytes,depth,filesCount})=>{
     const pct=parentBytes?100*(node.bytes||0)/parentBytes:100;
-    return `<tr class="clickable${selectedPath===node.path?' row-selected':''}" data-path="${esc(node.path)}" title="${esc(node.path)}"><td style="padding-left:${0.5+depth*1.2}em">${esc(node.name||node.path)}</td><td><span class="pctbar"><i style="width:${Math.min(100,Math.max(0,pct))}%"></i></span> ${pct.toFixed(1)}%</td><td>${mb(node.bytes)}</td><td>${fmt(node.count||0)}</td><td>${fmt(filesCount)}</td><td>${fmt(node.folders||0)}</td><td>${esc(fmtMtime(latestMtime(node)))}</td></tr>`;
+    const expandable=!!(node.children&&node.children.length);
+    const chevron=expandable?`<span class="chevron" data-toggle="${esc(node.path)}" title="${expandedFolders.has(node.path)?'Collapse':'Expand'}">${expandedFolders.has(node.path)?'▾':'▸'}</span>`:'<span class="chevron"></span>';
+    return `<tr class="clickable${selectedPath===node.path?' row-selected':''}" data-path="${esc(node.path)}" title="${esc(node.path)}"><td style="padding-left:${0.5+depth*1.2}em">${chevron}${esc(node.name||node.path)}</td><td><span class="pctbar"><i style="width:${Math.min(100,Math.max(0,pct))}%"></i></span> ${pct.toFixed(1)}%</td><td>${mb(node.bytes)}</td><td>${fmt(node.count||0)}</td><td>${fmt(filesCount)}</td><td>${fmt(node.folders||0)}</td><td>${esc(fmtMtime(latestMtime(node)))}</td></tr>`;
   }).join('');
   $('folderTable').querySelectorAll('tr.clickable').forEach(tr=>{
-    tr.onclick=()=>{const found=flattenTree(roots,null,0,[]).find(r=>r.node.path===tr.dataset.path);selectNode(found?found.node:null);};
+    tr.onclick=()=>selectNode(nodeByPath.get(tr.dataset.path)||null);
     tr.onmouseenter=()=>setHovered(tr.dataset.path);
     tr.onmouseleave=()=>setHovered('');
   });
+  $('folderTable').querySelectorAll('.chevron[data-toggle]').forEach(cv=>{
+    cv.onclick=(e)=>{e.stopPropagation();toggleFolder(cv.dataset.toggle);};
+  });
+}
+function toggleFolder(path){
+  if(!nodeByPath.has(path))return;
+  if(expandedFolders.has(path))expandedFolders.delete(path);else expandedFolders.add(path);
+  renderFolderTable(treeRoots);
 }
 function selectNode(node){
   selectedNode=node; selectedPath=node?node.path:null;
